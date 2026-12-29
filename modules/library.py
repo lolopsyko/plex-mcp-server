@@ -87,7 +87,7 @@ async def library_get_stats(library_name: str) -> str:
             result = {
                 "name": target_section['title'],
                 "type": library_type,
-                "totalItems": target_section.get('totalSize', 0)
+                "totalItems": 0  # The section list has no count: set from the items below
             }
             
             # Prepare URLs for concurrent requests
@@ -101,6 +101,7 @@ async def library_get_stats(library_name: str) -> str:
             )
             all_data = all_data['MediaContainer']
             unwatched_data = unwatched_data['MediaContainer']
+            result["totalItems"] = all_data.get('totalSize', all_data.get('size', 0))
             
             if library_type == 'movie':
                 movie_stats = {

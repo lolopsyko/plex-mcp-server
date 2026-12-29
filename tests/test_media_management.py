@@ -208,6 +208,33 @@ class MediaDeleteTests(Base):
         self.assertEqual(result["files_on_disk"], ["/media/a.mkv"])
         target.delete.assert_called_once_with()
 
+    async def test_containers_need_confirmation_and_list_their_files(self):
+        for kind, children in (("show", "episodes"), ("season", "episodes"), ("artist", "tracks"), ("album", "tracks")):
+            with self.subTest(kind=kind):
+                members = [SimpleNamespace(media=[SimpleNamespace(parts=[SimpleNamespace(file=f"/media/{n}")])])
+                           for n in range(30)]
+                target = Mock(spec=["ratingKey", "type", "title", "delete", children], ratingKey=5, type=kind)
+                target.title = "Example"
+                getattr(target, children).return_value = members
+                self.items[5] = target
+                result = await self.call("media_delete", media_id=5)
+                self.assertEqual(result["status"], "confirmation_required")
+                self.assertEqual((result[f"{children}_count"], result["files_count"], len(result["files_preview"])),
+                                 (30, 30, 20))
+                target.delete.assert_not_called()
+                result = await self.call("media_delete", media_id=5, confirm=True)
+                self.assertTrue(result["deleted"])
+                self.assertEqual(len(result["files_on_disk"]), 30)
+                target.delete.assert_called_once_with()
+
+    async def test_nothing_is_deleted_when_contents_cannot_be_listed(self):
+        target = Mock(ratingKey=5, type="show")
+        target.title = "Example"
+        target.episodes.side_effect = RuntimeError("timeout")
+        self.items[5] = target
+        self.assertEqual((await self.call("media_delete", media_id=5, confirm=True))["status"], "error")
+        target.delete.assert_not_called()
+
     async def test_plex_refusal_is_an_error(self):
         target = Mock(ratingKey=5, type="movie", media=[])
         target.title = "Example"

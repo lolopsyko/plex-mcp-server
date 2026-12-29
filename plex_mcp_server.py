@@ -20,8 +20,10 @@ from dotenv import load_dotenv # type: ignore
 
 def init_environment():
     """Load environment variables from standard locations."""
-    # Priority: 1) Current directory, 2) Config directory (~/.config/plex-mcp-server/.env)
-    loaded = load_dotenv()  # Current directory
+    # Priority: 1) Current directory, 2) next to this file (source checkout),
+    # 3) Config directory (~/.config/plex-mcp-server/.env). Existing values are kept.
+    loaded = load_dotenv(os.path.join(os.getcwd(), ".env"))
+    loaded = load_dotenv() or loaded  # Searches from this file, not the current directory
     
     config_dir = os.path.expanduser("~/.config/plex-mcp-server")
     config_env_file = os.path.join(config_dir, ".env")

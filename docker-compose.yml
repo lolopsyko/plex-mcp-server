@@ -1,7 +1,10 @@
 services:
   plex-mcp-server:
     build: .
-    image: ghcr.io/vladimir-tutin/plex-mcp-server:latest
+    # Always built from this checkout: the upstream image may lack MCP_BEARER_SECRET and
+    # MCP_READ_ONLY, and would ignore them without any warning.
+    image: plex-mcp-server:local
+    pull_policy: build
     restart: unless-stopped
     init: true
     ports:

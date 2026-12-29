@@ -35,8 +35,10 @@ pip install -e .
 
 ### Option 4: Docker
 
-The published image is `ghcr.io/vladimir-tutin/plex-mcp-server:latest` for Linux
-amd64 and arm64. It runs as a non-root user and serves Streamable HTTP at `/mcp`
+Build the image from this repository. The image published by the original project,
+`ghcr.io/vladimir-tutin/plex-mcp-server`, may not include `MCP_BEARER_SECRET` and
+`MCP_READ_ONLY`: it would ignore them silently and leave the server open.
+The container runs as a non-root user and serves Streamable HTTP at `/mcp`
 and legacy SSE at `/sse`. No media folders need to be mounted: it uses Plex's API.
 
 Follow the Docker setup below, then see
@@ -45,7 +47,7 @@ Follow the Docker setup below, then see
 #### Docker Compose
 
 ```bash
-git clone https://github.com/vladimir-tutin/plex-mcp-server.git
+git clone https://github.com/lolopsyko/plex-mcp-server.git
 cd plex-mcp-server
 cp .env.docker.example .env
 ```
@@ -67,8 +69,7 @@ The supplied example file defaults to loopback (`127.0.0.1`) instead, for access
 from the Docker host only. Keep `.env` private.
 
 ```bash
-docker compose pull
-docker compose up -d --no-build
+docker compose up -d --build
 docker compose logs -f
 ```
 
@@ -77,7 +78,7 @@ need a reachable HTTPS endpoint; follow [Public HTTPS access](#public-https-acce
 
 #### Other Docker deployments
 
-Use `ghcr.io/vladimir-tutin/plex-mcp-server:latest`, publish container port
+Build the image with `docker build -t plex-mcp-server:local .`, publish container port
 `3001` (TCP), and set these environment variables:
 
 | Key | Example value |
@@ -123,7 +124,7 @@ publish the container. Complete these steps before connecting a hosted client:
    them with a browser-login page at the proxy. This includes `/mcp`, `/sse`,
    `/messages/`, `/.well-known/` discovery paths, `/authorize`, and `/token`.
    The MCP server validates bearer tokens; Authentik handles the OAuth login.
-6. Recreate the container with the updated settings (`docker compose up -d --no-build`
+6. Recreate the container with the updated settings (`docker compose up -d --build`
    for Compose). Configure clients with `https://plexmcp.example.com/mcp` (Streamable HTTP)
    or `https://plexmcp.example.com/sse` (legacy SSE).
 
@@ -139,30 +140,24 @@ provider also moves, preserve its issuer URL and configuration or update
 
 #### Updating or building the image
 
-`latest` tracks published releases; `edge` tracks main. Use a version tag such as
-`1.2.0` to pin a release. Running containers do not update automatically.
-
-For Compose, update with:
+Running containers do not update automatically. Update the checkout, then rebuild:
 
 ```bash
-docker compose pull
-docker compose up -d --no-build
+git pull
+docker compose up -d --build
 ```
 
-To build from source, run `docker compose build --pull`, then
-`docker compose up -d --no-build`.
-
-To run the published image without Compose, prepare `.env` with the server
+To run the image without Compose, build it as above, then prepare `.env` with the server
 variables above and choose the host binding explicitly:
 
 ```bash
 docker run -d --name plex-mcp-server --restart unless-stopped --init \
-  --env-file .env -p 127.0.0.1:3001:3001 ghcr.io/vladimir-tutin/plex-mcp-server:latest
+  --env-file .env -p 127.0.0.1:3001:3001 plex-mcp-server:local
 ```
 
 This command publishes on loopback only. For standalone SSE, append
 `--transport sse --host 0.0.0.0 --port 3001`. For stdio, use
-`docker run --rm -i --env-file .env ghcr.io/vladimir-tutin/plex-mcp-server:latest --transport stdio`
+`docker run --rm -i --env-file .env plex-mcp-server:local --transport stdio`
 without publishing a port.
 
 ## Configuration
@@ -480,7 +475,7 @@ Tools for searching, inspecting, and editing specific media items.
 | `media_get_details` | Get comprehensive details for an item. | `media_title`, `library_name`, `media_id`, `username` |
 | `media_set_watched_status` | Mark an item watched or unwatched. Shows, seasons, albums and artists apply to every episode or track, including partly watched ones. | `media_id`, `watched`, `username` |
 | `media_edit_metadata` | Update tags, genres, summary, or title. | `media_title`, `media_id`, `library_name`, `new_title`, `new_summary`, `new_rating`, `new_release_date`, `new_genre`, `remove_genre`, `new_director`, `new_studio`, `new_tags` |
-| `media_delete` | Remove an item from Plex. Titles must match exactly. | `media_title`, `library_name`, `media_id` |
+| `media_delete` | Remove an item from Plex. Titles must match exactly. Shows, seasons, artists and albums need `confirm`. | `media_title`, `library_name`, `media_id`, `confirm` |
 | `media_get_artwork` | Retrieve posters or background artwork. | `media_title`, `media_id`, `library_name`, `image_types`, `output_format`, `output_dir` |
 | `media_set_artwork` | Set artwork from a local path or URL. | `media_title`, `media_id`, `library_name`, `art_type`, `filepath`, `url`, `lock` |
 | `media_list_available_artwork` | List alternative artwork available for selection. | `media_title`, `media_id`, `library_name`, `art_type` |

@@ -837,17 +837,22 @@ def media_get_artwork(media_title: str = None, media_id: int = None, library_nam
         return json.dumps({"status": "error", "message": f"Error getting images: {str(e)}"}, indent=4)
 
 @mcp.tool(annotations=DESTRUCTIVE)
-def media_delete(media_title: str = None, media_id: int = None, library_name: str = None) -> str:
+def media_delete(media_title: str = None, media_id: int = None, library_name: str = None, confirm: bool = False) -> str:
     """Delete a media item from the Plex library.
     
     A title only deletes when it is the sole search result and matches exactly
     (ignoring case). Otherwise nothing is deleted and the candidates are returned
     with their IDs.
     
+    A show, season, artist or album also deletes every episode or track in it. The first
+    call only reports what would be deleted: show that to the user, and pass confirm=True
+    only once they agree.
+    
     Args:
         media_title: Exact title of the media to delete (optional if media_id is provided)
         media_id: ID of the media to delete (optional if media_title is provided)
         library_name: Optional library name to limit search to when using media_title
+        confirm: Required to delete a show, season, artist or album
     """
     try:
         plex = connect_to_plex()
@@ -857,9 +862,20 @@ def media_delete(media_title: str = None, media_id: int = None, library_name: st
             return problem
         
         # Collected first: they are unavailable once the item is gone
-        file_paths = [part.file for version in getattr(media, 'media', None) or []
+        children = {"show": "episodes", "season": "episodes", "artist": "tracks", "album": "tracks"}.get(media.type)
+        items = getattr(media, children)() if children else [media]
+        file_paths = [part.file for item in items for version in getattr(item, 'media', None) or []
                       for part in version.parts if part.file]
-        result = {"deleted": True, "title": media.title, "type": media.type, "files_on_disk": file_paths}
+        contents = {f"{children}_count": len(items)} if children else {}
+        if children and not confirm:
+            return json.dumps({
+                "status": "confirmation_required",
+                "message": f"Nothing was deleted. This would delete the {media.type} '{media.title}' with "
+                           f"{len(items)} {children}. Call again with media_id and confirm=True once the user agrees.",
+                "media_id": media.ratingKey, "title": media.title, "type": media.type, **contents,
+                "files_count": len(file_paths), "files_preview": file_paths[:20]
+            }, indent=4)
+        result = {"deleted": True, "title": media.title, "type": media.type, **contents, "files_on_disk": file_paths}
         media.delete()
         return json.dumps(result, indent=4)
     except Exception as e:

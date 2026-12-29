@@ -15,6 +15,8 @@ services:
       - no-new-privileges:true
     env_file: .env
     environment:
+      # Sans ce réglage, les dates (historique, ajouts) s'affichent en UTC.
+      TZ: Europe/Paris
       # Lecture seule, sauf si .env contient MCP_READ_ONLY=false.
       MCP_READ_ONLY: "${MCP_READ_ONLY:-true}"
     ports:

@@ -61,7 +61,9 @@ class LibraryTests(Base):
         rows = {"3": [{}] * 2, "4": [{}] * 5}
         self.serve([{"title": "TV", "key": "2", "type": "show"}],
                    lambda path, query: rows.get(query.get("type"), [{"studio": "HBO", "year": 2001, "Genre": [{"tag": "War"}]}]))
-        stats = (await self.call("library_get_stats", library_name="TV"))["showStats"]
+        result = await self.call("library_get_stats", library_name="TV")
+        self.assertEqual(result["totalItems"], 1)
+        stats = result["showStats"]
         self.assertEqual((stats["shows"], stats["seasons"], stats["episodes"]), (1, 2, 5))
         self.assertEqual((stats["topStudios"], stats["byDecade"]), ({"HBO": 1}, {"2000": 1}))
 
