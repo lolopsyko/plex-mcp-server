@@ -11,7 +11,7 @@ from functools import wraps
 import aiohttp
 from plexapi.myplex import MyPlexAccount
 
-from modules import mcp, connect_to_plex
+from modules import mcp, connect_to_plex, DESTRUCTIVE, READ_ONLY, WRITE
 from modules.profiles import server_for_user
 
 DISCOVER = "https://discover.provider.plex.tv"
@@ -214,7 +214,7 @@ def _error(exc):
     return json.dumps({"status": "error", "message": message})
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 @_with_home_profile
 async def watchlist_list(offset: int = 0, limit: int = 50, home_user_id: int = None, pin: str = None, username: str = None, include_state: bool = True) -> str:
     """List the PLEX_TOKEN account's Watchlist, including titles outside the library.
@@ -243,7 +243,7 @@ async def watchlist_list(offset: int = 0, limit: int = 50, home_user_id: int = N
         return _error(exc)
 
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 @_with_home_profile
 async def watchlist_search(query: str, content_type: str = None, limit: int = 20, home_user_id: int = None, pin: str = None, username: str = None) -> str:
     """Search Plex Discover for movie/show GUIDs to add to the Watchlist.
@@ -294,7 +294,7 @@ async def _set(guid, desired):
         return _error(exc)
 
 
-@mcp.tool()
+@mcp.tool(annotations=WRITE)
 @_with_home_profile
 async def watchlist_add(guid: str, home_user_id: int = None, pin: str = None, username: str = None) -> str:
     """Add a movie/show GUID from watchlist_search to the PLEX_TOKEN account's Watchlist.
@@ -307,7 +307,7 @@ async def watchlist_add(guid: str, home_user_id: int = None, pin: str = None, us
     return await _set(guid, True)
 
 
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE)
 @_with_home_profile
 async def watchlist_remove(guid: str, home_user_id: int = None, pin: str = None, username: str = None) -> str:
     """Remove a GUID returned by watchlist_list from the PLEX_TOKEN account's Watchlist.

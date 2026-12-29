@@ -1,6 +1,7 @@
 **
 !Dockerfile
 !pyproject.toml
+!requirements.txt
 !README.md
 !LICENSE
 !plex_mcp_server.py

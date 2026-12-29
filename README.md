@@ -290,6 +290,23 @@ Direct execution defaults to `sse` when neither the variable nor flag is supplie
 For Docker stdio, the MCP client must launch the container with `docker run --rm -i`;
 no port mapping is needed.
 
+Without OAuth, set `MCP_BEARER_SECRET` (at least 32 random characters, for example from
+`openssl rand -hex 32`) to require `Authorization: Bearer <secret>` on every HTTP request.
+Whoever has it gets full access. `GET /health` always answers without it.
+
+Set `MCP_READ_ONLY=true` to disable every tool that changes, deletes, plays or saves
+anything. Disabled tools are hidden from clients and refused if called.
+It works with every transport.
+
+Outside Docker, HTTP transports listen on `127.0.0.1` only. To accept connections from
+other machines, add `--host 0.0.0.0` and enable OAuth.
+
+Artwork tools are restricted, because their paths and URLs come from the client:
+- Over HTTP, local files are off unless `MCP_FILES_DIR` names the one directory they may
+  use. When set, it also confines stdio.
+- Only image files can be uploaded, and image URLs must point to a public host. Set
+  `MCP_ALLOW_PRIVATE_IMAGE_URLS=true` to allow addresses on your own network.
+
 OAuth is optional on both HTTP transports. Enable it with `--oauth-enabled` or
 `MCP_OAUTH_ENABLED=true`, using the issuer settings below. Without OAuth, anyone
 who can reach the endpoints can call the tools; use an appropriate network boundary.
@@ -314,7 +331,7 @@ your identity provider), and exchange codes at `/token` (which the server proxie
 provider). Clients therefore only ever need **your MCP server URL** plus the provider's
 Client ID / Secret. The browser visits the provider to complete sign-in. Access tokens are JWTs
 validated against the provider's JWKS; the server checks signature, expiry, issuer, and
-(optionally) audience on every request, on both SSE and Streamable HTTP.
+audience on every request, on both SSE and Streamable HTTP.
 
 ### 1. Create an OAuth provider (Authentik example)
 1. **Providers → Create → OAuth2/OpenID Provider.** Client type *Confidential*, signing
@@ -332,7 +349,7 @@ validated against the provider's JWKS; the server checks signature, expiry, issu
    link capture an authorization code.
 3. **Applications → Create**, bind it to the provider, and **bind an access policy**
    (your user or group). Any Authentik user who can authorize this application gets full
-   control of Plex — there are no per-user roles inside the MCP server.
+   control of Plex unless you configure scopes in step 2.
 4. Copy the provider's **OpenID Configuration Issuer** URL, e.g.
    `https://auth.example.com/application/o/plexmcp-oauth/` (trailing slash included).
 
@@ -345,7 +362,7 @@ For Docker, enter these as environment variables using the
 MCP_OAUTH_ENABLED=true
 MCP_OAUTH_ISSUER=https://auth.example.com/application/o/plexmcp-oauth/
 MCP_SERVER_URL=https://plexmcp.example.com
-MCP_OAUTH_AUDIENCE=<Client ID>        # optional, recommended
+MCP_OAUTH_AUDIENCE=<Client ID>        # required
 ```
 or the equivalent flags: `--oauth-enabled --oauth-issuer … --server-url … --oauth-audience …`.
 
@@ -353,7 +370,12 @@ or the equivalent flags: `--oauth-enabled --oauth-issuer … --server-url … --
   allowed Host/Origin for DNS-rebinding protection. Use the base URL without `/mcp`
   or `/sse`; HTTPS is provided by your reverse proxy.
 - `MCP_OAUTH_AUDIENCE` makes the server reject tokens minted for any *other* client of
-  the same provider. Set it to the Client ID from step 1. Leaving it unset disables audience validation for compatibility with existing deployments.
+  the same provider. Set it to the Client ID from step 1. The server refuses to start
+  with OAuth enabled if this, the issuer or the server URL is missing.
+- By default any valid token has full control. To add levels, set `MCP_OAUTH_WRITE_SCOPE`
+  (tools that change something) and/or `MCP_OAUTH_DESTRUCTIVE_SCOPE` (tools that delete or
+  overwrite; defaults to the write scope) to scopes your provider puts in the access
+  token's `scope` or `scp` claim. Read-only tools need no extra scope.
 
 ### 3. Configure each client
 Use the Client ID and Secret from step 1 and one of these URLs:
@@ -384,9 +406,9 @@ Tools for exploring and managing your Plex libraries.
 | `library_list` | Lists all available libraries. | None |
 | `library_get_stats` | Gets statistics (count, size, types) for a library. | `library_name` |
 | `library_refresh` | Triggers a metadata refresh for a library. | `library_name` |
-| `library_scan` | Scans a library for new files. | `library_name` |
+| `library_scan` | Scans a library for new files. | `library_name`, `path` |
 | `library_get_details` | Gets detailed information about a library. | `library_name` |
-| `library_get_recently_added` | Lists recently added items in a library. | `library_name`, `limit: int` |
+| `library_get_recently_added` | Lists recently added items in a library. | `library_name`, `count` |
 | `library_get_contents` | Lists current library items with media IDs, filters, and pagination. | `library_name` (optional), `media_type`, `watched: bool`, `unwatched: bool`, `offset: int`, `limit: int`, `sort`, `title`, `genre`, `year`, `content_rating`, `director`, `actor`, `writer`, `resolution`, `network`, `studio`, `username` |
 
 To list watched movies currently in your library (rather than playback history):
@@ -454,14 +476,14 @@ Tools for searching, inspecting, and editing specific media items.
 
 | Command | Description | Parameters |
 |---------|-------------|------------|
-| `media_search` | Search for media across all libraries. | `query`, `library_name`, `content_type` |
+| `media_search` | Search for media across all libraries. | `query`, `content_type` |
 | `media_get_details` | Get comprehensive details for an item. | `media_title`, `library_name`, `media_id`, `username` |
 | `media_set_watched_status` | Mark an item watched or unwatched. Shows, seasons, albums and artists apply to every episode or track, including partly watched ones. | `media_id`, `watched`, `username` |
-| `media_edit_metadata` | Update tags, genres, summary, or title. | `media_title`, `library_name`, `new_title`, `new_summary`, `new_rating`, `new_release_date`, `new_genre`, `remove_genre`, `new_director`, `new_studio`, `new_tags` |
-| `media_delete` | Remove an item from Plex. | `media_title`, `library_name`, `media_id`, `username` |
-| `media_get_artwork` | Retrieve posters or background artwork. | `media_title`, `library_name`, `art_type: str` |
-| `media_set_artwork` | Set artwork from a local path or URL. | `media_title`, `library_name`, `poster_path`, `poster_url`, `background_path`, `background_url` |
-| `media_list_available_artwork` | List alternative artwork available for selection. | `media_title`, `library_name`, `art_type` |
+| `media_edit_metadata` | Update tags, genres, summary, or title. | `media_title`, `media_id`, `library_name`, `new_title`, `new_summary`, `new_rating`, `new_release_date`, `new_genre`, `remove_genre`, `new_director`, `new_studio`, `new_tags` |
+| `media_delete` | Remove an item from Plex. Titles must match exactly. | `media_title`, `library_name`, `media_id` |
+| `media_get_artwork` | Retrieve posters or background artwork. | `media_title`, `media_id`, `library_name`, `image_types`, `output_format`, `output_dir` |
+| `media_set_artwork` | Set artwork from a local path or URL. | `media_title`, `media_id`, `library_name`, `art_type`, `filepath`, `url`, `lock` |
+| `media_list_available_artwork` | List alternative artwork available for selection. | `media_title`, `media_id`, `library_name`, `art_type` |
 
 `library_get_contents`, `media_get_details` and `media_set_watched_status` accept
 `username` for a Home or shared user, using the configured admin credentials. Omit it
@@ -489,10 +511,10 @@ lookups. Individual episode progress is not included.
 
 | Command | Description | Parameters |
 |---|---|---|
-| `watchlist_list` | List Watchlist titles with local availability and watched/progress state. | `offset`, `limit` (1–100), `include_state` (default `true`) |
-| `watchlist_search` | Search Plex Discover for titles to add. | `query`, `content_type` (movie/show), `limit` (1–100) |
-| `watchlist_add` | Add a movie or show. | `guid` |
-| `watchlist_remove` | Remove a movie or show. | `guid` |
+| `watchlist_list` | List Watchlist titles with local availability and watched/progress state. | `offset`, `limit`, `include_state`, `home_user_id`, `username`, `pin` |
+| `watchlist_search` | Search Plex Discover for titles to add. | `query`, `content_type`, `limit`, `home_user_id`, `username`, `pin` |
+| `watchlist_add` | Add a movie or show. | `guid`, `home_user_id`, `username`, `pin` |
+| `watchlist_remove` | Remove a movie or show. | `guid`, `home_user_id`, `username`, `pin` |
 
 Search first, then pass the chosen result's `guid` to `watchlist_add`. To remove
 an entry, use its GUID from `watchlist_list`. These `plex://movie/...` or
@@ -513,10 +535,10 @@ Manage your personal and shared playlists.
 |---------|-------------|------------|
 | `playlist_list` | List playlists. | `library_name`, `content_type`, `username` |
 | `playlist_get_contents` | List playlist items. | `playlist_title`, `playlist_id`, `username` |
-| `playlist_create` | Create a playlist. | `playlist_title`, `item_titles`, `library_name`, `summary`, `username` |
+| `playlist_create` | Create a playlist. | `playlist_title`, `item_titles`, `item_ids`, `library_name`, `summary`, `username` |
 | `playlist_delete` | Delete a playlist. | `playlist_title`, `playlist_id`, `username` |
 | `playlist_add_to` | Add media items. | `playlist_title`, `playlist_id`, `item_titles`, `item_ids`, `username` |
-| `playlist_remove_from` | Remove playlist items. | `playlist_title`, `playlist_id`, `item_titles`, `username` |
+| `playlist_remove_from` | Remove playlist items. | `playlist_title`, `playlist_id`, `item_titles`, `item_ids`, `username` |
 | `playlist_edit` | Change title or summary. | `playlist_title`, `playlist_id`, `new_title`, `new_summary`, `username` |
 | `playlist_upload_poster` | Upload a poster. | `playlist_title`, `playlist_id`, `poster_url`, `poster_filepath`, `username` |
 | `playlist_copy_to_user` | Copy a playlist to another user. | `playlist_title`, `playlist_id`, `username`, `source_username` |
@@ -552,9 +574,9 @@ Organize movies and shows into collections.
 | Command | Description | Parameters |
 |---------|-------------|------------|
 | `collection_list` | List collections in a specific library. | `library_name` |
-| `collection_create` | Create a new collection. | `library_name`, `title`, `items: List[str]` |
-| `collection_add_to` | Add items to an existing collection. | `library_name`, `collection_title`, `items: List[str]`, `collection_id` |
-| `collection_remove_from` | Remove items from a collection. | `library_name`, `collection_title`, `items: List[str]`, `collection_id` |
+| `collection_create` | Create a new collection. | `library_name`, `collection_title`, `item_titles`, `item_ids` |
+| `collection_add_to` | Add items to an existing collection. | `library_name`, `collection_title`, `collection_id`, `item_titles`, `item_ids` |
+| `collection_remove_from` | Remove items from a collection. | `library_name`, `collection_title`, `collection_id`, `item_titles`, `item_ids` |
 | `collection_edit` | Edit collection metadata and settings. | `collection_title`, `collection_id`, `library_name`, `new_title`, `new_sort_title`, `new_summary`, `new_content_rating`, `new_labels`, `add_labels`, `remove_labels`, `poster_path`, `poster_url`, `background_path`, `background_url`, `new_advanced_settings` |
 | `collection_delete` | Delete a collection. | `collection_title`, `collection_id`, `library_name` |
 
@@ -582,7 +604,7 @@ Monitor real-time server activity.
 | Command | Description | Parameters |
 |---------|-------------|------------|
 | `sessions_get_active` | Get currently playing items and clients. | None |
-| `sessions_get_media_playback_history` | History for a specific media item. | `media_title`, `library_name`, `media_id`, `username` |
+| `sessions_get_media_playback_history` | History for a specific media item. | `media_title`, `library_name`, `media_id` |
 
 ### Server Module
 Maintenance and administrative tools.
@@ -591,7 +613,7 @@ Maintenance and administrative tools.
 |---------|-------------|------------|
 | `server_get_plex_logs` | Retrieve lines from Plex logs. | `num_lines`, `log_type`, `start_line`, `list_files`, `search_term` |
 | `server_get_info` | Basic server health and version info. | None |
-| `server_get_bandwidth`| Bandwidth usage statistics. | `timespan`, `lan` |
+| `server_get_bandwidth` | Bandwidth usage statistics. | `timespan`, `lan` |
 | `server_get_current_resources` | CPU/Memory usage of the host/process. | None |
 | `server_get_butler_tasks` | List scheduled maintenance tasks. | None |
 | `server_get_alerts` | Listen for server notifications/alerts. | `timeout` |
@@ -606,12 +628,12 @@ Control playback and navigation on Plex clients.
 | Command | Description | Parameters |
 |---------|-------------|------------|
 | `client_list` | List all available playback clients. | `include_details: bool`, `active_only: bool` |
-| `client_get_details` | Detailed info for a client. | `client_name`, `client_id` |
-| `client_get_timelines` | Current playback state/trackers. | `client_name`, `client_id` |
-| `client_start_playback` | Start playing a media item on a client. | `media_title`, `client_name`, `rating_key`, `offset`, `library_name`, `use_external_player` |
-| `client_control_playback` | Play, Pause, Stop, Seek, Skip. | `client_name`, `action`, `offset`, `client_id` |
-| `client_navigate` | Send remote control navigation commands. | `client_name`, `command`, `client_id` |
-| `client_set_streams` | Changes audio or subtitle tracks. | `client_name`, `audio_stream_id`, `subtitle_stream_id`, `client_id` |
+| `client_get_details` | Detailed info for a client. | `client_name` |
+| `client_get_timelines` | Current playback state/trackers. | `client_name` |
+| `client_start_playback` | Start playing a media item on a client. | `media_title`, `client_name`, `rating_key`, `offset`, `library_name` |
+| `client_control_playback` | Play, pause, stop, seek, skip, volume. | `client_name`, `action`, `parameter`, `media_type` |
+| `client_navigate` | Send remote control navigation commands. | `client_name`, `action` |
+| `client_set_streams` | Changes audio or subtitle tracks. | `client_name`, `audio_stream_id`, `subtitle_stream_id`, `video_stream_id` |
 
 ## Response Formats
 
@@ -638,28 +660,38 @@ All tools return information in JSON format for consistent parsing.
 ```
 
 ### Multiple Matches
-If an operation finds multiple items with the same name, it returns a list of specific identifiers:
+If several items match a title, nothing is changed. Call the tool again with the right ID:
 ```json
-[
-  {
-    "title": "The Office",
-    "id": 123,
-    "type": "show",
-    "year": 2005
-  },
-  {
-    "title": "The Office",
-    "id": 456,
-    "type": "show",
-    "year": 1995
-  }
-]
+{
+  "status": "multiple_matches",
+  "message": "Several items match 'The Office'. Use the ID of the right one.",
+  "count": 2,
+  "matches": [
+    {"id": 123, "title": "The Office", "type": "show", "year": 2005, "library": "TV Shows"},
+    {"id": 456, "title": "The Office", "type": "show", "year": 1995, "library": "TV Shows"}
+  ]
+}
 ```
+
+Tools that edit or delete media also require the title to match exactly.
+
+## Development
+
+Install the project with `pip install -e .`, then run the tests:
+
+```bash
+python -m unittest discover -s tests
+```
+
+They need no Plex server. CI runs them on every push, and before publishing a release.
+
+`requirements.txt` locks every package, including indirect ones, with its hash. After
+changing a dependency in `pyproject.toml`, regenerate it with the command in its header.
 
 ## Troubleshooting OAuth
 
-- **401 Unauthorized**: Ensure your `MCP_OAUTH_ISSUER` exactly matches the issuer URL in your identity provider (including trailing slashes). If `MCP_OAUTH_AUDIENCE` is set, it must equal the client ID your provider puts in the token's `aud` claim.
+- **401 Unauthorized**: Ensure your `MCP_OAUTH_ISSUER` exactly matches the issuer URL in your identity provider (including trailing slashes). `MCP_OAUTH_AUDIENCE` must equal the client ID your provider puts in the token's `aud` claim.
 - **Public URL**: `MCP_SERVER_URL` must be reachable by the client (e.g., plexmcp.example.com) and should use HTTPS.
 - **Redirect URI mismatch** (provider error page after login): the client's callback isn't in the provider's redirect list — see the table in step 1. Use the exact callback requested by the client. For Codex, replace `<callback-id>` in the example with the actual callback ID; only the loopback port should vary.
-- **Client hangs after login / "Couldn't connect"**: check the server log for `Token valid` vs `Token validation failed`. A failure right after a successful `/token` usually means `MCP_OAUTH_AUDIENCE` doesn't match the token's `aud` — unset it to confirm, then set it to the Client ID.
-- **First request slow**: token validation caches discovery metadata until restart and caches JWKS for `MCP_OAUTH_JWKS_CACHE_TTL` seconds (default 3600). After rotating signing keys in the provider, restart the server or wait for the cache to expire.
+- **Client hangs after login / "Couldn't connect"**: check the server log for `Token valid` vs `Token validation failed`. A failure right after a successful `/token` usually means `MCP_OAUTH_AUDIENCE` doesn't match the token's `aud`; set it to the Client ID.
+- **First request slow**: token validation caches discovery metadata until restart and caches JWKS for `MCP_OAUTH_JWKS_CACHE_TTL` seconds (default 3600). Rotated signing keys are picked up automatically, at most once every 30 seconds.

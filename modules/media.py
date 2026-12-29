@@ -1,14 +1,15 @@
-from modules import mcp, connect_to_plex
+from modules import mcp, connect_to_plex, DESTRUCTIVE, READ_ONLY, WRITE
 from modules.profiles import server_for_user
+from modules import safety
+from modules.lookup import failure, find_media
 import asyncio
 from typing import List
 from plexapi.exceptions import NotFound # type: ignore
-import base64
 import os
 import json
 
-@mcp.tool()
-async def media_search(query: str, content_type: str = None) -> str:
+@mcp.tool(annotations=READ_ONLY)
+def media_search(query: str, content_type: str = None) -> str:
     """Search for media across all libraries.
     
     Args:
@@ -17,7 +18,7 @@ async def media_search(query: str, content_type: str = None) -> str:
     """
     try:
         import requests
-        from urllib.parse import quote, urlencode
+        from urllib.parse import urlencode
 
         # Get Plex URL and token from environment
         plex_url = os.environ.get("PLEX_URL", "").rstrip('/')
@@ -32,7 +33,6 @@ async def media_search(query: str, content_type: str = None) -> str:
         # Prepare the search query parameters
         params = {
             "query": query,
-            "X-Plex-Token": plex_token,
             "limit": 100,  # Ensure we get a good number of results
             "includeCollections": 1,
             "includeExternalMedia": 1
@@ -64,7 +64,9 @@ async def media_search(query: str, content_type: str = None) -> str:
                 
         # Add headers for JSON response
         headers = {
-            'Accept': 'application/json'
+            'Accept': 'application/json',
+            # In a header, so errors that quote the URL cannot reveal it
+            'X-Plex-Token': plex_token
         }
         
         # Construct the URL
@@ -205,7 +207,7 @@ async def media_search(query: str, content_type: str = None) -> str:
             "message": f"Error searching: {str(e)}"
         })
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def media_get_details(media_title: str = None, media_id: int = None, library_name: str = None, username: str = None) -> str:
     """Get detailed information about a specific media item using PlexAPI's Media and Mixin functions.
     
@@ -221,85 +223,15 @@ async def media_get_details(media_title: str = None, media_id: int = None, libra
     watched_count and total_count.
     """
     try:
-        plex = await asyncio.to_thread(lambda: server_for_user(connect_to_plex(), username=username))
-        
-        # Validate that at least one identifier is provided
-        if media_id is None and not media_title:
-            return json.dumps({"error": "Either media_id or media_title must be provided."}, indent=4)
-        
-        # Search for the media
-        if media_id is not None:
-            # If media_id is provided, use it to directly fetch the item
-            try:
-                media = plex.fetchItem(media_id)
-                # Get details for the single item
-                details = get_media_details(media)
-                return json.dumps(details, indent=4)
-            except Exception as e:
-                return json.dumps({"error": f"Could not find media with ID {media_id}. Error: {str(e)}"}, indent=4)
-        else:
-            # Otherwise search by title
-            results = []
-            if library_name:
-                try:
-                    target_section = plex.library.section(library_name)
-                    results = target_section.search(query=media_title)
-                except Exception as e:
-                    return json.dumps({"status": "error", "message": f"Error searching library '{library_name}': {str(e)}"}, indent=4)
-            else:
-                # Search in all libraries, including specific searches for music content
-                results = plex.search(query=media_title)
-                
-                # If no results or we want to specifically check music libraries
-                if not results or any(word in media_title.lower() for word in ['song', 'track', 'album', 'artist', 'music']):
-                    # Get all music libraries
-                    music_libraries = [section for section in plex.library.sections() if section.type == 'artist']
-                    
-                    # Search in each music library
-                    for library in music_libraries:
-                        # Try searching for tracks
-                        track_results = library.search(query=media_title, libtype='track')
-                        results.extend(track_results)
-                        
-                        # Try searching for albums
-                        album_results = library.search(query=media_title, libtype='album')
-                        results.extend(album_results)
-                        
-                        # Try searching for artists
-                        artist_results = library.search(query=media_title, libtype='artist')
-                        results.extend(artist_results)
-            
-            if not results:
-                return json.dumps({"error": f"No media found matching '{media_title}'."}, indent=4)
-            
-            # Multiple results handling - return all matches
-            if len(results) > 1:
-                simplified_results = []
-                for item in results:
-                    try:
-                        simplified_results.append({
-                            'title': getattr(item, 'title', 'Unknown'),
-                            'type': getattr(item, 'type', 'unknown'),
-                            'id': getattr(item, 'ratingKey', None)
-                        })
-                    except Exception as item_error:
-                        # Skip items that cause errors
-                        continue
-                
-                # Only return results that have valid data
-                simplified_results = [item for item in simplified_results if item['id'] is not None]
-                
-                if simplified_results:
-                    return json.dumps(simplified_results, indent=4)
-                else:
-                    return json.dumps({"error": f"Found results for '{media_title}' but couldn't process them properly."}, indent=4)
-            else:
-                # Single result
-                details = get_media_details(results[0])
-                return json.dumps(details, indent=4)
+        def get_details():
+            plex = server_for_user(connect_to_plex(), username=username)
+            media, problem = find_media(plex, media_id, media_title, library_name)
+            return problem or json.dumps(get_media_details(media), indent=4)
+        # Entirely in the thread: reading an item's attributes can query Plex too
+        return await asyncio.to_thread(get_details)
     
     except Exception as e:
-        return json.dumps({"error": f"Error getting media details: {str(e)}"}, indent=4)
+        return json.dumps({"status": "error", "message": f"Error getting media details: {str(e)}"}, indent=4)
 
 # Helper function to extract media details
 def get_media_details(media):
@@ -571,7 +503,7 @@ def _watch_state(media):
     return {"watched": status == "watched", "watch_status": status,
             "watched_count": watched_count, "total_count": total_count}
 
-@mcp.tool()
+@mcp.tool(annotations=DESTRUCTIVE)
 async def media_set_watched_status(media_id: int, watched: bool, username: str = None) -> str:
     """Mark a Plex media item as watched or unwatched.
 
@@ -633,17 +565,17 @@ async def media_set_watched_status(media_id: int, watched: bool, username: str =
             "message": f"Error setting watched status for media ID {media_id}: {str(e)}"
         }, indent=2)
 
-@mcp.tool()
-async def media_edit_metadata(media_title: str, library_name: str = None, 
+@mcp.tool(annotations=DESTRUCTIVE)
+def media_edit_metadata(media_title: str = None, library_name: str = None, 
                         new_title: str = None, new_summary: str = None, new_rating: float = None,
                         new_release_date: str = None,  # Add this parameter
                         new_genre: str = None, remove_genre: str = None,
                         new_director: str = None, new_studio: str = None,
-                        new_tags: List[str] = None) -> str:
+                        new_tags: List[str] = None, media_id: int = None) -> str:
     """Edit metadata for a specific media item.
     
     Args:
-        media_title: Title of the media to edit
+        media_title: Title of the media to edit (optional if media_id is provided)
         library_name: Optional library name to limit search to
         new_title: New title for the item
         new_summary: New summary/description
@@ -654,27 +586,14 @@ async def media_edit_metadata(media_title: str, library_name: str = None,
         new_director: New director to add (movies only)
         new_studio: New studio to set
         new_tags: List of tags to add
+        media_id: ID of the media to edit; use it when several items share a title
     """
     try:
         plex = connect_to_plex()
         
-        # Search for the media
-        if library_name:
-            try:
-                library = plex.library.section(library_name)
-                results = library.search(query=media_title)
-            except NotFound:
-                return f"Library '{library_name}' not found."
-        else:
-                results = plex.search(query=media_title)
-        
-        if not results:
-            return f"No media found matching '{media_title}'."
-        
-        if len(results) > 1:
-            return f"Multiple items found with title '{media_title}'. Please specify a library or use a more specific title."
-        
-        media = results[0]
+        media, problem = find_media(plex, media_id, media_title, library_name, exact=True)
+        if problem:
+            return problem
         changes_made = []
         
         # Use the appropriate mixin methods based on metadata field
@@ -683,21 +602,21 @@ async def media_edit_metadata(media_title: str, library_name: str = None,
                 media.editTitle(new_title)
                 changes_made.append(f"title changed to '{new_title}'")
             except Exception as e:
-                return f"Error setting title: {str(e)}"
+                return failure(f"Error setting title: {str(e)}", changes_already_made=changes_made)
                 
         if new_summary:
             try:
                 media.editSummary(new_summary)
                 changes_made.append("summary updated")
             except Exception as e:
-                return f"Error setting summary: {str(e)}"
+                return failure(f"Error setting summary: {str(e)}", changes_already_made=changes_made)
 
         if new_rating is not None:
             try:
                 media.rate(new_rating)
                 changes_made.append(f"rating changed to {new_rating}")
             except Exception as e:
-                return f"Error setting rating: {str(e)}"
+                return failure(f"Error setting rating: {str(e)}", changes_already_made=changes_made)
                 
         if new_studio:
             try:
@@ -705,9 +624,9 @@ async def media_edit_metadata(media_title: str, library_name: str = None,
                     media.editStudio(new_studio)
                     changes_made.append(f"studio changed to '{new_studio}'")
                 else:
-                    return f"This media type doesn't support changing the studio"
+                    return failure("This media type doesn't support changing the studio", changes_already_made=changes_made)
             except Exception as e:
-                return f"Error setting studio: {str(e)}"
+                return failure(f"Error setting studio: {str(e)}", changes_already_made=changes_made)
         
         # Handle genres using the appropriate mixin methods
         if new_genre:
@@ -719,9 +638,9 @@ async def media_edit_metadata(media_title: str, library_name: str = None,
                         media.addGenre(new_genre)
                         changes_made.append(f"added genre '{new_genre}'")
                 else:
-                    return f"This media type doesn't support adding genres"
+                    return failure("This media type doesn't support adding genres", changes_already_made=changes_made)
             except Exception as e:
-                return f"Error adding genre: {str(e)}"
+                return failure(f"Error adding genre: {str(e)}", changes_already_made=changes_made)
                 
         if remove_genre:
             try:
@@ -732,9 +651,9 @@ async def media_edit_metadata(media_title: str, library_name: str = None,
                         media.removeGenre(matching_genres[0])
                         changes_made.append(f"removed genre '{remove_genre}'")
                 else:
-                    return f"This media type doesn't support removing genres"
+                    return failure("This media type doesn't support removing genres", changes_already_made=changes_made)
             except Exception as e:
-                return f"Error removing genre: {str(e)}"
+                return failure(f"Error removing genre: {str(e)}", changes_already_made=changes_made)
         
         # Handle directors using the appropriate mixin methods
         if new_director and hasattr(media, 'addDirector'):
@@ -745,7 +664,7 @@ async def media_edit_metadata(media_title: str, library_name: str = None,
                     media.addDirector(new_director)
                     changes_made.append(f"added director '{new_director}'")
             except Exception as e:
-                return f"Error adding director: {str(e)}"
+                return failure(f"Error adding director: {str(e)}", changes_already_made=changes_made)
         
 
                 # Add handling for release date
@@ -758,43 +677,42 @@ async def media_edit_metadata(media_title: str, library_name: str = None,
                     media.editOriginallyAvailable(date_obj)
                     changes_made.append(f"updated release date to '{new_release_date}'")
                 else:
-                    return f"This media type doesn't support editing release dates"
+                    return failure("This media type doesn't support editing release dates", changes_already_made=changes_made)
             except Exception as e:
-                return f"Error updating release date: {str(e)}"
+                return failure(f"Error updating release date: {str(e)}", changes_already_made=changes_made)
             
         # Handle tags/labels
         if new_tags:
-            for tag in new_tags:
-                try:
-                    if hasattr(media, 'addLabel'):
-                        # Check if tag already exists
-                        existing_labels = [l.tag.lower() for l in getattr(media, 'labels', [])]
-                        if tag.lower() not in existing_labels:
-                            media.addLabel(tag)
-                            changes_made.append(f"added tag '{tag}'")
-                    else:
-                        return f"This media type doesn't support adding tags/labels"
-                except Exception as e:
-                    return f"Error adding tag '{tag}': {str(e)}"
+            try:
+                if hasattr(media, 'addLabel'):
+                    existing_labels = {l.tag.casefold() for l in getattr(media, 'labels', [])}
+                    added = [tag for tag in new_tags if tag.casefold() not in existing_labels]
+                    if added:
+                        # One call: each one resends the labels loaded earlier, so
+                        # adding them one by one would drop the previous additions.
+                        media.addLabel(added)
+                        changes_made.extend(f"added tag '{tag}'" for tag in added)
+                else:
+                    return failure("This media type doesn't support adding tags/labels", changes_already_made=changes_made)
+            except Exception as e:
+                return failure(f"Error adding tags: {str(e)}", changes_already_made=changes_made)
+        
+        if not changes_made:
+            return json.dumps({"status": "success", "message": f"No changes were made to '{media.title}'."}, indent=4)
         
         # Refresh to apply changes
         try:
             media.refresh()
-        except Exception as e:
+        except Exception:
             # Changes might still be applied even if refresh fails
             pass
         
-
-        
-        if not changes_made:
-            return f"No changes were made to '{media.title}'."
-            
-        return f"Successfully updated metadata for '{media.title}'. Changes: {', '.join(changes_made)}."
+        return json.dumps({"status": "success", "message": f"Successfully updated metadata for '{media.title}'. Changes: {', '.join(changes_made)}."}, indent=4)
     except Exception as e:
-        return f"Error editing metadata: {str(e)}"
+        return failure(f"Error editing metadata: {str(e)}")
 
-@mcp.tool()
-async def media_get_artwork(media_title: str = None, media_id: int = None, library_name: str = None,
+@mcp.tool(annotations=WRITE)
+def media_get_artwork(media_title: str = None, media_id: int = None, library_name: str = None,
                          image_types: List[str] = ["poster"], output_format: str = "base64",
                          output_dir: str = "./") -> str:
     """Get images for a specific media item.
@@ -805,55 +723,15 @@ async def media_get_artwork(media_title: str = None, media_id: int = None, libra
         library_name: Optional library name to limit search to when using media_title
         image_types: List of image types to get (poster, art/background, logo, banner, thumb)
         output_format: Format to return image data in (base64, url, or file_path)
-        output_dir: Directory to save images to when using file output format
+        output_dir: Directory to save images to with file_path. Over HTTP this requires MCP_FILES_DIR.
+        URLs are returned without the Plex token, so opening them requires signing in to Plex.
     """
     try:
         plex = connect_to_plex()
         
-        # Validate that at least one identifier is provided
-        if not media_id and not media_title:
-            return json.dumps({"error": "Either media_id or media_title must be provided"}, indent=4)
-        
-        # Find the media
-        media = None
-        
-        # If media_id is provided, use it to directly fetch the media
-        if media_id:
-            try:
-                media = plex.fetchItem(media_id)
-                if not media:
-                    return json.dumps({"error": f"Media with ID '{media_id}' not found"}, indent=4)
-            except Exception as e:
-                return json.dumps({"error": f"Error fetching media by ID: {str(e)}"}, indent=4)
-        else:
-            # Search for the media by title
-            results = []
-            if library_name:
-                try:
-                    library = plex.library.section(library_name)
-                    results = library.search(query=media_title)
-                except NotFound:
-                    return json.dumps({"error": f"Library '{library_name}' not found"}, indent=4)
-            else:
-                # Search in all libraries
-                results = plex.search(query=media_title)
-            
-            if not results:
-                return json.dumps({"error": f"No media found matching '{media_title}'"}, indent=4)
-            
-            # If multiple results, return the possible matches
-            if len(results) > 1:
-                matches = []
-                for item in results:
-                    matches.append({
-                        "title": getattr(item, 'title', 'Unknown'),
-                        "id": getattr(item, 'ratingKey', None),
-                        "type": getattr(item, 'type', 'unknown'),
-                        "year": getattr(item, 'year', None)
-                    })
-                return json.dumps(matches, indent=4)
-            
-            media = results[0]
+        media, problem = find_media(plex, media_id, media_title, library_name)
+        if problem:
+            return problem
         
         # Map image types to their URL attributes and collection methods
         image_map = {
@@ -887,6 +765,7 @@ async def media_get_artwork(media_title: str = None, media_id: int = None, libra
             if not img_url:
                 result[img_type] = {"error": f"No {img_type} artwork found for this media"}
                 continue
+            img_url = safety.without_token(img_url)
             
             # Get available artwork versions
             available_versions = []
@@ -908,7 +787,12 @@ async def media_get_artwork(media_title: str = None, media_id: int = None, libra
             
             # Get the image data
             import requests
-            response = requests.get(img_url)
+            from urllib.parse import urljoin
+            response = plex._session.get(img_url, headers={'X-Plex-Token': plex._token},
+                                         timeout=30, allow_redirects=False)
+            if response.is_redirect:
+                # Follow without the token, which must stay on the Plex server
+                response = requests.get(urljoin(img_url, response.headers['Location']), timeout=30)
             
             if response.status_code != 200:
                 result[img_type] = {"error": f"Failed to download {img_type} image: HTTP {response.status_code}"}
@@ -918,10 +802,9 @@ async def media_get_artwork(media_title: str = None, media_id: int = None, libra
             
             # Handle file output
             if output_format == "file_path":
-                file_path = os.path.join(output_dir, f"{media.title}_{img_type}.jpg")
-                
                 # Save the file
                 try:
+                    file_path = safety.output_file(output_dir, f"{media.title}_{img_type}")
                     with open(file_path, 'wb') as f:
                         f.write(image_data)
                     result[img_type] = {
@@ -951,210 +834,71 @@ async def media_get_artwork(media_title: str = None, media_id: int = None, libra
         return json.dumps(result, indent=4)
         
     except Exception as e:
-        return json.dumps({"error": f"Error getting images: {str(e)}"}, indent=4)
+        return json.dumps({"status": "error", "message": f"Error getting images: {str(e)}"}, indent=4)
 
-@mcp.tool()
-async def media_delete(media_title: str = None, media_id: int = None, library_name: str = None) -> str:
+@mcp.tool(annotations=DESTRUCTIVE)
+def media_delete(media_title: str = None, media_id: int = None, library_name: str = None) -> str:
     """Delete a media item from the Plex library.
     
+    A title only deletes when it is the sole search result and matches exactly
+    (ignoring case). Otherwise nothing is deleted and the candidates are returned
+    with their IDs.
+    
     Args:
-        media_title: Title of the media to delete (optional if media_id is provided)
+        media_title: Exact title of the media to delete (optional if media_id is provided)
         media_id: ID of the media to delete (optional if media_title is provided)
         library_name: Optional library name to limit search to when using media_title
     """
     try:
         plex = connect_to_plex()
         
-        # Validate that at least one identifier is provided
-        if not media_id and not media_title:
-            return json.dumps({"error": "Either media_id or media_title must be provided"}, indent=4)
+        media, problem = find_media(plex, media_id, media_title, library_name, exact=True)
+        if problem:
+            return problem
         
-        # Find the media
-        media = None
-        
-        # If media_id is provided, use it to directly fetch the media
-        if media_id:
-            try:
-                # Try fetching by ratingKey
-                try:
-                    media = plex.fetchItem(media_id)
-                except:
-                    # If that fails, try searching in all libraries
-                    media = None
-                
-                if not media:
-                    return json.dumps({"error": f"Media with ID '{media_id}' not found"}, indent=4)
-                
-                # Get the file path for information
-                file_paths = []
-                try:
-                    if hasattr(media, 'media') and media.media:
-                        for media_item in media.media:
-                            if hasattr(media_item, 'parts') and media_item.parts:
-                                for part in media_item.parts:
-                                    if hasattr(part, 'file') and part.file:
-                                        file_paths.append(part.file)
-                except Exception:
-                    pass
-                
-                # Store the title to return after deletion
-                media_title_to_return = media.title
-                media_type = getattr(media, 'type', 'unknown')
-                
-                # Perform the deletion
-                try:
-                    media.delete()
-                    return json.dumps({
-                        "deleted": True,
-                        "title": media_title_to_return,
-                        "type": media_type,
-                        "files_on_disk": file_paths
-                    }, indent=4)
-                except Exception as delete_error:
-                    return json.dumps({"error": f"Error during deletion: {str(delete_error)}"}, indent=4)
-                
-            except Exception as e:
-                return json.dumps({"error": f"Error fetching media by ID: {str(e)}"}, indent=4)
-        else:
-            # Search for the media by title
-            results = []
-            if library_name:
-                try:
-                    library = plex.library.section(library_name)
-                    results = library.search(query=media_title)
-                except NotFound:
-                    return json.dumps({"error": f"Library '{library_name}' not found"}, indent=4)
-            else:
-                # Search in all libraries
-                results = plex.search(query=media_title)
-            
-            if not results:
-                return json.dumps({"error": f"No media found matching '{media_title}'"}, indent=4)
-            
-            # Filter results to only include valid media types
-            valid_media_results = []
-            for item in results:
-                if hasattr(item, 'type') and getattr(item, 'type', None) in ['movie', 'show', 'episode', 'season', 'artist', 'album', 'track']:
-                    valid_media_results.append(item)
-            
-            # If no valid media results, return an error
-            if not valid_media_results:
-                return json.dumps({"error": f"Found results for '{media_title}' but none were valid media items"}, indent=4)
-                
-            # When searching by title, always return multiple matches if multiple are found
-            # This allows the user to select the specific media item they want to delete
-            if len(valid_media_results) > 1:
-                matches = []
-                for item in valid_media_results:
-                    try:
-                        match_data = {
-                            "title": getattr(item, 'title', 'Unknown'),
-                            "id": getattr(item, 'ratingKey', None),
-                            "type": getattr(item, 'type', 'unknown')
-                        }
-                        
-                        # Add year if available (helps differentiate movies with same title)
-                        if hasattr(item, 'year'):
-                            match_data["year"] = item.year
-                            
-                        # Add library info if available
-                        if hasattr(item, 'librarySectionTitle'):
-                            match_data["library"] = item.librarySectionTitle
-                            
-                        # Add additional disambiguation info based on type
-                        if item.type == 'episode':
-                            if hasattr(item, 'grandparentTitle'):
-                                match_data["show"] = item.grandparentTitle
-                            if hasattr(item, 'parentIndex'):
-                                match_data["season"] = item.parentIndex
-                            if hasattr(item, 'index'):
-                                match_data["episode"] = item.index
-                        elif item.type == 'season':
-                            if hasattr(item, 'parentTitle'):
-                                match_data["show"] = item.parentTitle
-                            if hasattr(item, 'index'):
-                                match_data["season_number"] = item.index
-                        elif item.type == 'album':
-                            if hasattr(item, 'parentTitle'):
-                                match_data["artist"] = item.parentTitle
-                        elif item.type == 'track':
-                            if hasattr(item, 'grandparentTitle'):
-                                match_data["artist"] = item.grandparentTitle
-                            if hasattr(item, 'parentTitle'):
-                                match_data["album"] = item.parentTitle
-                        
-                        matches.append(match_data)
-                    except Exception as e:
-                        # Skip items that cause errors
-                        continue
-                
-                if matches:
-                    return json.dumps(matches, indent=4)
-                else:
-                    return json.dumps({"error": f"Found results for '{media_title}' but none had valid attributes"}, indent=4)
-            else:
-                # Use the single valid result
-                media = valid_media_results[0]
-                
-                # Get the file path for information
-                file_paths = []
-                try:
-                    if hasattr(media, 'media') and media.media:
-                        for media_item in media.media:
-                            if hasattr(media_item, 'parts') and media_item.parts:
-                                for part in media_item.parts:
-                                    if hasattr(part, 'file') and part.file:
-                                        file_paths.append(part.file)
-                except Exception:
-                    pass
-                
-                # Store the title to return after deletion
-                media_title_to_return = media.title
-                media_type = getattr(media, 'type', 'unknown')
-                
-                # Perform the deletion
-                try:
-                    media.delete()
-                    return json.dumps({
-                        "deleted": True,
-                        "title": media_title_to_return,
-                        "type": media_type,
-                        "files_on_disk": file_paths
-                    }, indent=4)
-                except Exception as delete_error:
-                    return json.dumps({"error": f"Error during deletion: {str(delete_error)}"}, indent=4)
-                
+        # Collected first: they are unavailable once the item is gone
+        file_paths = [part.file for version in getattr(media, 'media', None) or []
+                      for part in version.parts if part.file]
+        result = {"deleted": True, "title": media.title, "type": media.type, "files_on_disk": file_paths}
+        media.delete()
+        return json.dumps(result, indent=4)
     except Exception as e:
-        return json.dumps({"error": f"Error deleting media: {str(e)}"}, indent=4)
+        return json.dumps({"status": "error", "message": f"Error deleting media: {str(e)}"}, indent=4)
 
-@mcp.tool()
-async def media_set_artwork(media_title: str, library_name: str = None,
+@mcp.tool(annotations=WRITE)
+def media_set_artwork(media_title: str = None, library_name: str = None,
                           art_type: str = "poster", 
                           filepath: str = None, url: str = None,
-                          lock: bool = False) -> str:
+                          lock: bool = False, media_id: int = None) -> str:
     """Set artwork for a specific media item.
     
     Args:
-        media_title: Title of the media to set artwork for
+        media_title: Title of the media to set artwork for (optional if media_id is provided)
         library_name: Optional library name to limit search to
         art_type: Type of artwork to set (poster, background/art, logo)
         filepath: Path to the local image file
         url: URL to the image file
         lock: Whether to lock the artwork to prevent Plex from changing it
+        media_id: ID of the media to set artwork for; use it when several items share a title
     """
     try:
         if not filepath and not url:
-            return "Error: Either filepath or url must be provided."
+            return failure("Either filepath or url must be provided.")
             
         if filepath and url:
-            return "Error: Please provide either filepath OR url, not both."
+            return failure("Please provide either filepath OR url, not both.")
         
         # Normalize art type
         art_type = art_type.lower()
         valid_types = ["poster", "background", "art", "logo"]
         
         if art_type not in valid_types:
-            return f"Invalid art type: {art_type}. Supported types: {', '.join(valid_types)}"
+            return failure(f"Invalid art type: {art_type}. Supported types: {', '.join(valid_types)}")
+        
+        if filepath:
+            filepath = safety.image_file(filepath)
+        else:
+            safety.image_url(url)
         
         # Map art types to their upload methods
         upload_map = {
@@ -1174,35 +918,19 @@ async def media_set_artwork(media_title: str, library_name: str = None,
         
         plex = connect_to_plex()
         
-        # Search for the media
-        if library_name:
-            try:
-                library = plex.library.section(library_name)
-                results = library.search(query=media_title)
-            except NotFound:
-                return f"Library '{library_name}' not found."
-        else:
-            results = plex.search(query=media_title)
-        
-        if not results:
-            return f"No media found matching '{media_title}'."
-        
-        if len(results) > 1:
-            return f"Multiple items found with title '{media_title}'. Please specify a library or use a more specific title."
-        
-        media = results[0]
+        media, problem = find_media(plex, media_id, media_title, library_name, exact=True)
+        if problem:
+            return problem
         
         # Check if the object supports this art type
         upload_method = upload_map.get(art_type)
         if not hasattr(media, upload_method):
-            return f"This media item doesn't support setting {art_type} artwork."
+            return failure(f"This media item doesn't support setting {art_type} artwork.")
         
         # Upload the artwork
         upload_fn = getattr(media, upload_method)
         
         if filepath:
-            if not os.path.isfile(filepath):
-                return f"Artwork file not found: {filepath}"
             upload_fn(filepath=filepath)
         else:  # url
             upload_fn(url=url)
@@ -1213,14 +941,14 @@ async def media_set_artwork(media_title: str, library_name: str = None,
             if hasattr(media, lock_method):
                 lock_fn = getattr(media, lock_method)
                 lock_fn()
-                return f"Successfully set and locked {art_type} artwork for '{media.title}'."
+                return json.dumps({"status": "success", "message": f"Successfully set and locked {art_type} artwork for '{media.title}'."}, indent=4)
         
-        return f"Successfully set {art_type} artwork for '{media.title}'."
+        return json.dumps({"status": "success", "message": f"Successfully set {art_type} artwork for '{media.title}'."}, indent=4)
     except Exception as e:
-        return f"Error setting {art_type} artwork: {str(e)}"
+        return failure(f"Error setting {art_type} artwork: {str(e)}")
 
-@mcp.tool()
-async def media_list_available_artwork(media_title: str = None, media_id: int = None, library_name: str = None, art_type: str = "poster") -> str:
+@mcp.tool(annotations=READ_ONLY)
+def media_list_available_artwork(media_title: str = None, media_id: int = None, library_name: str = None, art_type: str = "poster") -> str:
     """List all available artwork for a specific media item.
     
     Args:
@@ -1230,10 +958,6 @@ async def media_list_available_artwork(media_title: str = None, media_id: int = 
         art_type: Type of artwork to list (poster, background/art, logo)
     """
     try:
-        # Validate that at least one identifier is provided
-        if not media_id and not media_title:
-            return json.dumps({"error": "Either media_id or media_title must be provided"}, indent=4)
-            
         # Normalize art type
         art_type = art_type.lower()
         
@@ -1246,96 +970,18 @@ async def media_list_available_artwork(media_title: str = None, media_id: int = 
         }
         
         if art_type not in art_methods:
-            return json.dumps({"error": f"Invalid art type: {art_type}. Supported types: {', '.join(art_methods.keys())}"}, indent=4)
+            return json.dumps({"status": "error", "message": f"Invalid art type: {art_type}. Supported types: {', '.join(art_methods.keys())}"}, indent=4)
         
         plex = connect_to_plex()
         
-        # Find the media
-        media = None
-        
-        # If media_id is provided, use it to directly fetch the media
-        if media_id:
-            try:
-                media = plex.fetchItem(media_id)
-                if not media:
-                    return json.dumps({"error": f"Media with ID '{media_id}' not found"}, indent=4)
-                
-                # Verify object type is a media item that can have artwork
-                if not hasattr(media, 'type') or getattr(media, 'type', None) not in ['movie', 'show', 'episode', 'season', 'artist', 'album', 'track']:
-                    return json.dumps({"error": f"The item with ID {media_id} is not a media item that can have artwork"}, indent=4)
-            except Exception as e:
-                return json.dumps({"error": f"Error fetching media by ID: {str(e)}"}, indent=4)
-        else:
-            # Search for the media by title
-            if library_name:
-                try:
-                    library = plex.library.section(library_name)
-                    results = library.search(query=media_title)
-                except NotFound:
-                    return json.dumps({"error": f"Library '{library_name}' not found"}, indent=4)
-            else:
-                results = plex.search(query=media_title)
-            
-            if not results:
-                return json.dumps({"error": f"No media found matching '{media_title}'"}, indent=4)
-            
-            # Filter results to only include valid media types
-            valid_media_results = []
-            for item in results:
-                if hasattr(item, 'type') and getattr(item, 'type', None) in ['movie', 'show', 'episode', 'season', 'artist', 'album', 'track']:
-                    valid_media_results.append(item)
-            
-            # If no valid media results, return an error
-            if not valid_media_results:
-                return json.dumps({"error": f"Found results for '{media_title}' but none were valid media items that can have artwork"}, indent=4)
-            
-            # When searching by title, always return multiple matches if multiple are found
-            # This allows the user to select the specific media item they want
-            if len(valid_media_results) > 1:
-                matches = []
-                for item in valid_media_results:
-                    try:
-                        match_data = {
-                            "title": getattr(item, 'title', 'Unknown'),
-                            "id": getattr(item, 'ratingKey', None),
-                            "type": getattr(item, 'type', 'unknown')
-                        }
-                        
-                        # Add year if available (helps differentiate movies with same title)
-                        if hasattr(item, 'year'):
-                            match_data["year"] = item.year
-                            
-                        # Add additional disambiguation info based on type
-                        if item.type == 'episode':
-                            if hasattr(item, 'grandparentTitle'):
-                                match_data["show"] = item.grandparentTitle
-                            if hasattr(item, 'parentIndex'):
-                                match_data["season"] = item.parentIndex
-                            if hasattr(item, 'index'):
-                                match_data["episode"] = item.index
-                        elif item.type == 'season':
-                            if hasattr(item, 'parentTitle'):
-                                match_data["show"] = item.parentTitle
-                            if hasattr(item, 'index'):
-                                match_data["season_number"] = item.index
-                        
-                        matches.append(match_data)
-                    except Exception as e:
-                        # Skip items that cause errors
-                        continue
-                
-                if matches:
-                    return json.dumps(matches, indent=4)
-                else:
-                    return json.dumps({"error": f"Found results for '{media_title}' but none had valid attributes"}, indent=4)
-            else:
-                # Use the single valid result
-                media = valid_media_results[0]
+        media, problem = find_media(plex, media_id, media_title, library_name)
+        if problem:
+            return problem
         
         # Check if the object supports this art type
         art_method = art_methods.get(art_type)
         if not hasattr(media, art_method):
-            return json.dumps({"error": f"This media item doesn't support {art_type} artwork"}, indent=4)
+            return json.dumps({"status": "error", "message": f"This media item doesn't support {art_type} artwork"}, indent=4)
         
         # Get available artwork safely
         try:
@@ -1343,7 +989,7 @@ async def media_list_available_artwork(media_title: str = None, media_id: int = 
             artwork_list = get_art_fn()
             
             if not artwork_list:
-                return json.dumps({"error": f"No {art_type} artwork found for media"}, indent=4)
+                return json.dumps({"status": "error", "message": f"No {art_type} artwork found for media"}, indent=4)
             
             # Build response as JSON
             artwork_info = []
@@ -1366,6 +1012,6 @@ async def media_list_available_artwork(media_title: str = None, media_id: int = 
                 "artwork": artwork_info
             }, indent=4)
         except Exception as art_error:
-            return json.dumps({"error": f"Error retrieving {art_type} artwork: {str(art_error)}"}, indent=4)
+            return json.dumps({"status": "error", "message": f"Error retrieving {art_type} artwork: {str(art_error)}"}, indent=4)
     except Exception as e:
-        return json.dumps({"error": f"Error listing {art_type} artwork: {str(e)}"}, indent=4)
+        return json.dumps({"status": "error", "message": f"Error listing {art_type} artwork: {str(e)}"}, indent=4)

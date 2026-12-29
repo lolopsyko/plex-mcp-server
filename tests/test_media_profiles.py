@@ -55,7 +55,7 @@ class MediaProfileTests(unittest.IsolatedAsyncioTestCase):
                 module, "server_for_user", side_effect=ProfileAccessError("User unavailable")
             ), patch.object(library, "async_get_json", AsyncMock()) as request:
                 result = await self.call(name, dict(args, username="Unknown"))
-                self.assertIn("User unavailable", result["error"])
+                self.assertIn("User unavailable", result["message"])
                 request.assert_not_called()
                 connect.return_value.fetchItem.assert_not_called()
 

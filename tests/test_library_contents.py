@@ -26,7 +26,7 @@ class LibraryContentsTests(unittest.IsolatedAsyncioTestCase):
             side_effect=responses,
         ) as request:
             result = json.loads(await library_get_contents("Test", **filters))
-        self.assertNotIn("error", result)
+        self.assertNotEqual(result.get("status"), "error")
         return result, request.await_args_list
 
     async def test_watched_movies_include_ids_and_preserve_pagination(self):
@@ -90,7 +90,7 @@ class LibraryContentsTests(unittest.IsolatedAsyncioTestCase):
     async def test_media_type_validation_before_connection(self):
         with patch("modules.library.connect_to_plex") as connect:
             for args in ({}, {"media_type": "wrong"}, {"media_type": "movie", "limit": 0}):
-                self.assertIn('error', json.loads(await library_get_contents(**args)))
+                self.assertEqual(json.loads(await library_get_contents(**args))['status'], 'error')
             connect.assert_not_called()
 
     async def test_episode_type_in_named_library(self):
@@ -106,13 +106,13 @@ class LibraryContentsTests(unittest.IsolatedAsyncioTestCase):
             'modules.library.async_get_json',new_callable=AsyncMock
         ) as request:
             result=json.loads(await library_get_contents(media_type='track',resolution='4k'))
-            self.assertIn('Unsupported filters',result['error'])
+            self.assertIn('Unsupported filters',result['message'])
             request.assert_not_awaited()
 
     async def test_invalid_resolution_rejected_before_connection(self):
         with patch('modules.library.connect_to_plex') as connect:
             result=json.loads(await library_get_contents(media_type='movie',resolution='bad-value'))
-            self.assertIn('resolution must be',result['error'])
+            self.assertIn('resolution must be',result['message'])
             connect.assert_not_called()
 
     async def test_unwatched_show_filter_uses_remaining_episodes(self):
@@ -202,7 +202,7 @@ class LibraryContentsTests(unittest.IsolatedAsyncioTestCase):
     async def test_conflicting_filters_rejected_before_connection(self):
         with patch("modules.library.connect_to_plex") as connect:
             result = json.loads(await library_get_contents("Test", watched=True, unwatched=True))
-        self.assertIn("cannot both be true", result["error"])
+        self.assertIn("cannot both be true", result["message"])
         connect.assert_not_called()
 
     async def test_same_name_artists_keep_distinct_ids_and_tracks(self):

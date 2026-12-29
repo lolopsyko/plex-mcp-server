@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import jwt
 from aiohttp import web
-from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 from modules import auth
 
@@ -104,8 +104,39 @@ class OAuthValidationTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await auth.validate_token(self.token())
 
+    async def test_token_without_expiry_is_rejected(self):
+        token = jwt.encode({'iss': self.issuer, 'sub': 'test-user'}, self.key, algorithm='RS256', headers={'kid': 'test-key'})
+        with self.assertRaisesRegex(ValueError, 'exp'):
+            await auth.validate_token(token)
+
     async def test_expired_cache_refetches_keys(self):
         await auth.validate_token(self.token())
         auth.jwks_cache._ttl_seconds = 0
         await auth.validate_token(self.token())
         self.assertEqual(self.requests, ['discovery', 'keys', 'keys'])
+
+    def ec_token(self, kid):
+        key = ec.generate_private_key(ec.SECP256R1())
+        jwk = json.loads(jwt.algorithms.ECAlgorithm.to_jwk(key.public_key()))
+        jwk["kid"] = kid
+        token = jwt.encode({"iss": self.issuer, "sub": "ec-user", "exp": time.time() + 60}, key,
+                           algorithm="ES256", headers={"kid": kid})
+        return jwk, token
+
+    async def test_es256(self):
+        self.jwk, token = self.ec_token("ec")
+        self.assertEqual((await auth.validate_token(token))["sub"], "ec-user")
+
+    async def test_rotated_keys_are_picked_up_without_allowing_floods(self):
+        await auth.validate_token(self.token())
+        self.jwk, token = self.ec_token("rotated")
+        with self.assertRaises(ValueError):
+            await auth.validate_token(token)
+        self.assertEqual(self.requests.count("keys"), 1)
+        auth.jwks_cache._last_fetch -= auth.JWKS_REFRESH_INTERVAL
+        self.assertEqual((await auth.validate_token(token))["sub"], "ec-user")
+        _, unknown = self.ec_token("unknown")
+        for _ in range(3):
+            with self.assertRaises(ValueError):
+                await auth.validate_token(unknown)
+        self.assertEqual(self.requests.count("keys"), 2)

@@ -1,13 +1,13 @@
 import json
-import requests
 import aiohttp
 import asyncio
+from datetime import datetime
 from plexapi.exceptions import NotFound # type: ignore
-from modules import mcp, connect_to_plex
+from modules import mcp, connect_to_plex, READ_ONLY, WRITE
+from modules.lookup import find_section
 from modules.profiles import server_for_user
 from urllib.parse import urljoin
-import time
-from typing import Optional, Union, List, Dict
+from typing import Optional, Union
 
 def get_plex_headers(plex):
     """Get standard Plex headers for HTTP requests"""
@@ -29,8 +29,8 @@ async def async_get_json(session, url, headers):
             raise Exception(f"Plex API error {status}: {error_msg}")
         return await response.json()
 
-@mcp.tool()
-async def library_list() -> str:
+@mcp.tool(annotations=READ_ONLY)
+def library_list() -> str:
     """List all available libraries on the Plex server."""
     try:
         plex = connect_to_plex()
@@ -47,14 +47,14 @@ async def library_list() -> str:
                 "totalSize": lib.totalSize,
                 "uuid": lib.uuid,
                 "locations": lib.locations,
-                "updatedAt": lib.updatedAt.isoformat()
+                "updatedAt": lib.updatedAt.isoformat() if lib.updatedAt else None
             }
         
         return json.dumps(libraries_dict)
     except Exception as e:
-        return json.dumps({"error": f"Error listing libraries: {str(e)}"})
+        return json.dumps({"status": "error", "message": f"Error listing libraries: {str(e)}"})
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def library_get_stats(library_name: str) -> str:
     """Get statistics for a specific library.
     
@@ -62,7 +62,7 @@ async def library_get_stats(library_name: str) -> str:
         library_name: Name of the library to get stats for
     """
     try:
-        plex = connect_to_plex()
+        plex = await asyncio.to_thread(connect_to_plex)
         base_url = plex._baseurl
         headers = get_plex_headers(plex)
         
@@ -78,7 +78,7 @@ async def library_get_stats(library_name: str) -> str:
                     break
                     
             if not target_section:
-                return json.dumps({"error": f"Library '{library_name}' not found"})
+                return json.dumps({"status": "error", "message": f"Library '{library_name}' not found"})
                 
             section_id = target_section['key']
             library_type = target_section['type']
@@ -295,10 +295,10 @@ async def library_get_stats(library_name: str) -> str:
             return json.dumps(result)
             
     except Exception as e:
-        return json.dumps({"error": f"Error getting library stats: {str(e)}"})
+        return json.dumps({"status": "error", "message": f"Error getting library stats: {str(e)}"})
 
-@mcp.tool()
-async def library_refresh(library_name: Optional[str] = None) -> str:
+@mcp.tool(annotations=WRITE)
+def library_refresh(library_name: Optional[str] = None) -> str:
     """Refresh a specific library or all libraries.
     
     Args:
@@ -309,17 +309,9 @@ async def library_refresh(library_name: Optional[str] = None) -> str:
         
         if library_name:
             # Refresh a specific library
-            section = None
-            all_sections = plex.library.sections()
-            
-            # Find the section with matching name (case-insensitive)
-            for s in all_sections:
-                if s.title.lower() == library_name.lower():
-                    section = s
-                    break
-            
-            if not section:
-                return json.dumps({"error": f"Library '{library_name}' not found. Available libraries: {', '.join([s.title for s in all_sections])}"})
+            section, problem = find_section(plex, library_name)
+            if problem:
+                return problem
             
             # Refresh the library
             section.refresh()
@@ -329,10 +321,10 @@ async def library_refresh(library_name: Optional[str] = None) -> str:
             plex.library.refresh()
             return json.dumps({"success": True, "message": "Refreshing all libraries. This may take some time."})
     except Exception as e:
-        return json.dumps({"error": f"Error refreshing library: {str(e)}"})
+        return json.dumps({"status": "error", "message": f"Error refreshing library: {str(e)}"})
 
-@mcp.tool()
-async def library_scan(library_name: str, path: Optional[str] = None) -> str:
+@mcp.tool(annotations=WRITE)
+def library_scan(library_name: str, path: Optional[str] = None) -> str:
     """Scan a specific library or part of a library.
     
     Args:
@@ -342,18 +334,9 @@ async def library_scan(library_name: str, path: Optional[str] = None) -> str:
     try:
         plex = connect_to_plex()
         
-        # Find the specified library
-        section = None
-        all_sections = plex.library.sections()
-        
-        # Find the section with matching name (case-insensitive)
-        for s in all_sections:
-            if s.title.lower() == library_name.lower():
-                section = s
-                break
-        
-        if not section:
-            return json.dumps({"error": f"Library '{library_name}' not found. Available libraries: {', '.join([s.title for s in all_sections])}"})
+        section, problem = find_section(plex, library_name)
+        if problem:
+            return problem
         
         # Scan the library
         if path:
@@ -361,15 +344,15 @@ async def library_scan(library_name: str, path: Optional[str] = None) -> str:
                 section.update(path=path)
                 return json.dumps({"success": True, "message": f"Scanning path '{path}' in library '{section.title}'. This may take some time."})
             except NotFound:
-                return json.dumps({"error": f"Path '{path}' not found in library '{section.title}'."})
+                return json.dumps({"status": "error", "message": f"Path '{path}' not found in library '{section.title}'."})
         else:
             section.update()
             return json.dumps({"success": True, "message": f"Scanning library '{section.title}'. This may take some time."})
     except Exception as e:
-        return json.dumps({"error": f"Error scanning library: {str(e)}"})
+        return json.dumps({"status": "error", "message": f"Error scanning library: {str(e)}"})
 
-@mcp.tool()
-async def library_get_details(library_name: str) -> str:
+@mcp.tool(annotations=READ_ONLY)
+def library_get_details(library_name: str) -> str:
     """Get detailed information about a specific library, including folder paths and settings.
     
     Args:
@@ -378,18 +361,9 @@ async def library_get_details(library_name: str) -> str:
     try:
         plex = connect_to_plex()
         
-        # Get all library sections
-        all_sections = plex.library.sections()
-        target_section = None
-        
-        # Find the section with the matching name (case-insensitive)
-        for section in all_sections:
-            if section.title.lower() == library_name.lower():
-                target_section = section
-                break
-        
-        if not target_section:
-            return json.dumps({"error": f"Library '{library_name}' not found. Available libraries: {', '.join([s.title for s in all_sections])}"})
+        target_section, problem = find_section(plex, library_name)
+        if problem:
+            return problem
         
         # Create the result dictionary
         result = {
@@ -403,42 +377,12 @@ async def library_get_details(library_name: str) -> str:
             "language": target_section.language
         }
         
-        # Get additional attributes using _data
-        data = target_section._data
-        
-        # Add scanner settings if available
-        if 'scannerSettings' in data:
-            scanner_settings = {}
-            for setting in data['scannerSettings']:
-                if 'value' in setting:
-                    scanner_settings[setting.get('key', 'unknown')] = setting['value']
-            if scanner_settings:
-                result["scannerSettings"] = scanner_settings
-        
-        # Add agent settings if available
-        if 'agentSettings' in data:
-            agent_settings = {}
-            for setting in data['agentSettings']:
-                if 'value' in setting:
-                    agent_settings[setting.get('key', 'unknown')] = setting['value']
-            if agent_settings:
-                result["agentSettings"] = agent_settings
-        
-        # Add advanced settings if available
-        if 'advancedSettings' in data:
-            advanced_settings = {}
-            for setting in data['advancedSettings']:
-                if 'value' in setting:
-                    advanced_settings[setting.get('key', 'unknown')] = setting['value']
-            if advanced_settings:
-                result["advancedSettings"] = advanced_settings
-                
         return json.dumps(result)
     except Exception as e:
-        return json.dumps({"error": f"Error getting library details: {str(e)}"})
+        return json.dumps({"status": "error", "message": f"Error getting library details: {str(e)}"})
 
-@mcp.tool()
-async def library_get_recently_added(count: int = 50, library_name: Optional[str] = None) -> str:
+@mcp.tool(annotations=READ_ONLY)
+def library_get_recently_added(count: int = 50, library_name: Optional[str] = None) -> str:
     """Get recently added media across all libraries or in a specific library.
     
     Args:
@@ -450,18 +394,9 @@ async def library_get_recently_added(count: int = 50, library_name: Optional[str
         
         # Check if we need to filter by library
         if library_name:
-            # Find the specified library
-            section = None
-            all_sections = plex.library.sections()
-            
-            # Find the section with matching name (case-insensitive)
-            for s in all_sections:
-                if s.title.lower() == library_name.lower():
-                    section = s
-                    break
-            
-            if not section:
-                return json.dumps({"error": f"Library '{library_name}' not found. Available libraries: {', '.join([s.title for s in all_sections])}"})
+            section, problem = find_section(plex, library_name)
+            if problem:
+                return problem
             
             # Get recently added from this library
             recent = section.recentlyAdded(maxresults=count)
@@ -469,12 +404,7 @@ async def library_get_recently_added(count: int = 50, library_name: Optional[str
             # Get recently added across all libraries
             recent = plex.library.recentlyAdded()
             # Sort by date added (newest first) and limit to count
-            if recent:
-                try:
-                    recent = sorted(recent, key=lambda x: getattr(x, 'addedAt', None), reverse=True)[:count]
-                except Exception as sort_error:
-                    # If sorting fails, just take the first 'count' items
-                    recent = recent[:count]
+            recent = sorted(recent, key=lambda x: getattr(x, 'addedAt', None) or datetime.min, reverse=True)[:count]
         
         if not recent:
             return json.dumps({"message": "No recently added items found."})
@@ -563,9 +493,9 @@ async def library_get_recently_added(count: int = 50, library_name: Optional[str
         
         return json.dumps(result)
     except Exception as e:
-        return json.dumps({"error": f"Error getting recently added items: {str(e)}"})
+        return json.dumps({"status": "error", "message": f"Error getting recently added items: {str(e)}"})
 
-@mcp.tool()
+@mcp.tool(annotations=READ_ONLY)
 async def library_get_contents(
     library_name: Optional[str] = None,
     unwatched: bool = False, 
@@ -622,17 +552,17 @@ async def library_get_contents(
     """
     type_ids = {"movie": 1, "show": 2, "episode": 4, "artist": 8, "album": 9, "track": 10}
     if media_type is not None and media_type not in type_ids:
-        return json.dumps({"error": "media_type must be movie, show, episode, artist, album, or track"})
+        return json.dumps({"status": "error", "message": "media_type must be movie, show, episode, artist, album, or track"})
     if not library_name and not media_type:
-        return json.dumps({"error": "Specify library_name or media_type"})
+        return json.dumps({"status": "error", "message": "Specify library_name or media_type"})
     if resolution is not None:
         resolution = resolution.strip().lower()
         if resolution not in {'sd', '480', '576', '720', '1080', '2k', '4k', '8k'}:
-            return json.dumps({'error': 'resolution must be sd, 480, 576, 720, 1080, 2k, 4k, or 8k'})
+            return json.dumps({"status": "error", "message": 'resolution must be sd, 480, 576, 720, 1080, 2k, 4k, or 8k'})
     if offset < 0 or limit < 1:
-        return json.dumps({"error": "offset must be nonnegative and limit must be positive"})
+        return json.dumps({"status": "error", "message": "offset must be nonnegative and limit must be positive"})
     if watched and unwatched:
-        return json.dumps({"error": "watched and unwatched cannot both be true"})
+        return json.dumps({"status": "error", "message": "watched and unwatched cannot both be true"})
 
     try:
         plex = await asyncio.to_thread(lambda: server_for_user(connect_to_plex(), username=username))
@@ -647,12 +577,12 @@ async def library_get_contents(
                 target_section = next((section for section in sections_data['MediaContainer']['Directory']
                                        if section['title'].lower() == library_name.lower()), None)
                 if target_section is None:
-                    return json.dumps({"error": f"Library '{library_name}' not found."})
+                    return json.dumps({"status": "error", "message": f"Library '{library_name}' not found."})
                 section_id = target_section['key']
                 allowed = {'movie': {'movie'}, 'show': {'show', 'episode'},
                            'artist': {'artist', 'album', 'track'}}
                 if media_type and media_type not in allowed.get(target_section['type'], set()):
-                    return json.dumps({"error": f"media_type '{media_type}' is incompatible with this library"})
+                    return json.dumps({"status": "error", "message": f"media_type '{media_type}' is incompatible with this library"})
             library_type = media_type or target_section['type']
 
             from urllib.parse import urlencode
@@ -710,7 +640,7 @@ async def library_get_contents(
             }
             invalid = set(supplied) - supported.get(library_type, set())
             if invalid:
-                return json.dumps({'error': f"Unsupported filters for {library_type}: {', '.join(sorted(invalid))}"})
+                return json.dumps({"status": "error", "message": f"Unsupported filters for {library_type}: {', '.join(sorted(invalid))}"})
             for field in list(supplied):
                 if library_type == 'episode' and field in {'genre', 'contentRating', 'director', 'actor', 'writer', 'network', 'studio'}:
                     query_params['show.' + field] = query_params.pop(field)
@@ -906,4 +836,4 @@ async def library_get_contents(
             return json.dumps(result)
             
     except Exception as e:
-        return json.dumps({"error": f"Error getting library contents: {str(e)}"})
+        return json.dumps({"status": "error", "message": f"Error getting library contents: {str(e)}"})

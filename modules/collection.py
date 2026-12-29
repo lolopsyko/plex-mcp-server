@@ -1,12 +1,22 @@
-from plexapi.collection import Collection # type: ignore
 from typing import List, Dict, Any
-from modules import mcp, connect_to_plex
-import os
-from plexapi.exceptions import NotFound, BadRequest  # type: ignore
+from modules import mcp, connect_to_plex, DESTRUCTIVE, READ_ONLY, WRITE
+from modules import safety
+from modules.lookup import failure, find_collection, find_items, find_section, pick_members
 import json
 
-@mcp.tool()
-async def collection_list(library_name: str = None) -> str:
+
+def _summary(collection):
+    return {
+        "title": collection.title,
+        "summary": collection.summary,
+        "is_smart": collection.smart,
+        "ID": collection.ratingKey,
+        "items": collection.childCount
+    }
+
+
+@mcp.tool(annotations=READ_ONLY)
+def collection_list(library_name: str = None) -> str:
     """List all collections on the Plex server or in a specific library.
     
     Args:
@@ -14,382 +24,107 @@ async def collection_list(library_name: str = None) -> str:
     """
     try:
         plex = connect_to_plex()
-        collections_data = []
-        
-        # If library_name is provided, only show collections from that library
         if library_name:
-            try:
-                library = plex.library.section(library_name)
-                collections = library.collections()
-                for collection in collections:
-                    collection_info = {
-                        "title": collection.title,
-                        "summary": collection.summary,
-                        "is_smart": collection.smart,
-                        "ID": collection.ratingKey,
-                        "items": collection.childCount
-                    }
-                    collections_data.append(collection_info)
-                
-                return json.dumps(collections_data, indent=4)
-            except NotFound:
-                return json.dumps({"error": f"Library '{library_name}' not found"}, indent=4)
+            library, problem = find_section(plex, library_name)
+            if problem:
+                return problem
+            return json.dumps([_summary(c) for c in library.collections()], indent=4)
         
-        # No library specified, get collections from all movie and show libraries
-        movie_libraries = []
-        show_libraries = []
-        
+        # No library specified, group the collections of all movie and show libraries
+        libraries = {}
         for section in plex.library.sections():
-            if section.type == 'movie':
-                movie_libraries.append(section)
-            elif section.type == 'show':
-                show_libraries.append(section)
-        
-        # Group collections by library
-        libraries_collections = {}
-        
-        # Get movie collections
-        for library in movie_libraries:
-            lib_collections = []
-            
-            for collection in library.collections():
-                collection_info = {
-                    "title": collection.title,
-                    "summary": collection.summary,
-                    "is_smart": collection.smart,
-                    "ID": collection.ratingKey,
-                    "items": collection.childCount
+            if section.type in ('movie', 'show'):
+                collections = [_summary(c) for c in section.collections()]
+                libraries[section.title] = {
+                    "type": section.type,
+                    "collections_count": len(collections),
+                    "collections": collections
                 }
-                lib_collections.append(collection_info)
-            
-            libraries_collections[library.title] = {
-                "type": "movie",
-                "collections_count": len(lib_collections),
-                "collections": lib_collections
-            }
-        
-        # Get TV show collections
-        for library in show_libraries:
-            lib_collections = []
-            
-            for collection in library.collections():
-                collection_info = {
-                    "title": collection.title,
-                    "summary": collection.summary,
-                    "is_smart": collection.smart,
-                    "ID": collection.ratingKey,
-                    "items": collection.childCount
-                }
-                lib_collections.append(collection_info)
-            
-            libraries_collections[library.title] = {
-                "type": "show",
-                "collections_count": len(lib_collections),
-                "collections": lib_collections
-            }
-        
-        return json.dumps(libraries_collections, indent=4)
+        return json.dumps(libraries, indent=4)
     except Exception as e:
-        return json.dumps({"error": str(e)}, indent=4)
+        return failure(str(e))
 
-@mcp.tool()
-async def collection_create(collection_title: str, library_name: str, item_titles: List[str] = None, item_ids: List[int] = None) -> str:
+
+@mcp.tool(annotations=WRITE)
+def collection_create(collection_title: str, library_name: str, item_titles: List[str] = None, item_ids: List[int] = None) -> str:
     """Create a new collection with specified items.
     
     Args:
         collection_title: Title for the new collection
         library_name: Name of the library to create the collection in
-        item_titles: List of media titles to include in the collection (optional if item_ids is provided)
+        item_titles: List of exact media titles to include (optional if item_ids is provided)
         item_ids: List of media IDs to include in the collection (optional if item_titles is provided)
     """
     try:
+        if not item_titles and not item_ids:
+            return failure("Either item_titles or item_ids must be provided")
         plex = connect_to_plex()
+        library, problem = find_section(plex, library_name)
+        if problem:
+            return problem
+        if any(c.title.casefold() == collection_title.casefold() for c in library.collections()):
+            return failure(f"Collection '{collection_title}' already exists in library '{library_name}'")
         
-        # Validate that at least one item source is provided
-        if (not item_titles or len(item_titles) == 0) and (not item_ids or len(item_ids) == 0):
-            return json.dumps({"error": "Either item_titles or item_ids must be provided"}, indent=4)
-        
-        # Find the library
-        try:
-            library = plex.library.section(library_name)
-        except NotFound:
-            return json.dumps({"error": f"Library '{library_name}' not found"}, indent=4)
-        
-        # Check if collection already exists
-        try:
-            existing_collection = next((c for c in library.collections() if c.title.lower() == collection_title.lower()), None)
-            if existing_collection:
-                return json.dumps({"error": f"Collection '{collection_title}' already exists in library '{library_name}'"}, indent=4)
-        except Exception:
-            pass  # If we can't check existing collections, proceed anyway
-        
-        # Find items to add to the collection
-        items = []
-        not_found = []
-        
-        # If we have item IDs, try to add by ID first
-        if item_ids and len(item_ids) > 0:
-            for item_id in item_ids:
-                try:
-                    # Try to fetch the item by ID
-                    item = plex.fetchItem(item_id)
-                    if item:
-                        items.append(item)
-                    else:
-                        not_found.append(str(item_id))
-                except Exception as e:
-                    not_found.append(str(item_id))
-        
-        # If we have item titles, search for them
-        if item_titles and len(item_titles) > 0:
-            for title in item_titles:
-                # Search for the media item
-                search_results = library.search(title=title)
-                
-                if search_results:
-                    # Check for exact title match (case insensitive)
-                    exact_matches = [item for item in search_results if item.title.lower() == title.lower()]
-                    
-                    if exact_matches:
-                        items.append(exact_matches[0])
-                    else:
-                        # No exact match, collect possible matches
-                        possible_matches = []
-                        for item in search_results:
-                            possible_matches.append({
-                                "title": item.title,
-                                "id": item.ratingKey,
-                                "type": item.type,
-                                "year": item.year if hasattr(item, 'year') and item.year else None
-                            })
-                        
-                        not_found.append({
-                            "title": title,
-                            "possible_matches": possible_matches
-                        })
-                else:
-                    not_found.append(title)
-        
-        # If we have possible matches but no items to add, return the possible matches
-        if not items and any(isinstance(item, dict) for item in not_found):
-            possible_matches_response = []
-            for item in not_found:
-                if isinstance(item, dict) and "possible_matches" in item:
-                    for match in item["possible_matches"]:
-                        if match not in possible_matches_response:
-                            possible_matches_response.append(match)
-            
-            return json.dumps({"Multiple Possible Matches Use ID":possible_matches_response}, indent=4)
-        
+        items, unresolved = find_items(plex, [library], item_ids, item_titles)
         if not items:
-            return json.dumps({"error": "No matching media items found for the collection"}, indent=4)
+            return failure("No matching media items found for the collection", **unresolved)
         
-        # Create the collection
         collection = library.createCollection(title=collection_title, items=items)
-        
         return json.dumps({
             "created": True,
             "title": collection.title,
             "id": collection.ratingKey,
             "library": library_name,
             "items_added": len(items),
-            "items_not_found": [item for item in not_found if not isinstance(item, dict)]
+            **unresolved
         }, indent=4)
     except Exception as e:
-        return json.dumps({"error": str(e)}, indent=4)
+        return failure(str(e))
 
-@mcp.tool()
-async def collection_add_to(collection_title: str = None, collection_id: int = None, library_name: str = None, item_titles: List[str] = None, item_ids: List[int] = None) -> str:
+
+@mcp.tool(annotations=WRITE)
+def collection_add_to(collection_title: str = None, collection_id: int = None, library_name: str = None, item_titles: List[str] = None, item_ids: List[int] = None) -> str:
     """Add items to an existing collection.
     
     Args:
         collection_title: Title of the collection to add to (optional if collection_id is provided)
         collection_id: ID of the collection to add to (optional if collection_title is provided)
         library_name: Name of the library containing the collection (required if using collection_title)
-        item_titles: List of media titles to add to the collection (optional if item_ids is provided)
+        item_titles: List of exact media titles to add (optional if item_ids is provided)
         item_ids: List of media IDs to add to the collection (optional if item_titles is provided)
     """
     try:
+        if not item_titles and not item_ids:
+            return failure("Either item_titles or item_ids must be provided")
         plex = connect_to_plex()
+        collection, problem = find_collection(plex, collection_id, collection_title, library_name)
+        if problem:
+            return problem
         
-        # Validate that at least one identifier is provided
-        if not collection_id and not collection_title:
-            return json.dumps({"error": "Either collection_id or collection_title must be provided"}, indent=4)
+        sections = [collection.section()] if item_titles else []
+        items, unresolved = find_items(plex, sections, item_ids, item_titles)
+        if not items:
+            return failure("No matching media items found to add to the collection", **unresolved)
         
-        # Validate that at least one item source is provided
-        if (not item_titles or len(item_titles) == 0) and (not item_ids or len(item_ids) == 0):
-            return json.dumps({"error": "Either item_titles or item_ids must be provided"}, indent=4)
-        
-        # Find the collection
-        collection = None
-        library = None
-        
-        # If collection_id is provided, use it to directly fetch the collection
-        if collection_id:
-            try:
-                # Try fetching by ratingKey first
-                try:
-                    collection = plex.fetchItem(collection_id)
-                except:
-                    # If that fails, try finding by key in all libraries
-                    collection = None
-                    for section in plex.library.sections():
-                        if section.type in ['movie', 'show']:
-                            try:
-                                for c in section.collections():
-                                    if c.ratingKey == collection_id:
-                                        collection = c
-                                        library = section
-                                        break
-                                if collection:
-                                    break
-                            except:
-                                continue
-                
-                if not collection:
-                    return json.dumps({"error": f"Collection with ID '{collection_id}' not found"}, indent=4)
-            except Exception as e:
-                return json.dumps({"error": f"Error fetching collection by ID: {str(e)}"}, indent=4)
-        else:
-            # If we're searching by title
-            if not library_name:
-                return json.dumps({"error": "Library name is required when adding items by collection title"}, indent=4)
-            
-            # Find the library
-            try:
-                library = plex.library.section(library_name)
-            except NotFound:
-                return json.dumps({"error": f"Library '{library_name}' not found"}, indent=4)
-            
-            # Find matching collections
-            matching_collections = [c for c in library.collections() if c.title.lower() == collection_title.lower()]
-            
-            if not matching_collections:
-                return json.dumps({"error": f"Collection '{collection_title}' not found in library '{library_name}'"}, indent=4)
-            
-            # If multiple matching collections, return list of matches with IDs
-            if len(matching_collections) > 1:
-                matches = []
-                for c in matching_collections:
-                    matches.append({
-                        "title": c.title,
-                        "id": c.ratingKey,
-                        "library": library_name,
-                        "item_count": c.childCount if hasattr(c, 'childCount') else len(c.items())
-                    })
-                
-                # Return as a direct array like playlist_list
-                return json.dumps(matches, indent=4)
-            
-            collection = matching_collections[0]
-        
-        # Find items to add
-        items_to_add = []
-        not_found = []
-        already_in_collection = []
-        current_items = collection.items()
-        current_item_ids = [item.ratingKey for item in current_items]
-        
-        # If we have item IDs, try to add by ID first
-        if item_ids and len(item_ids) > 0:
-            for item_id in item_ids:
-                try:
-                    # Try to fetch the item by ID
-                    item = plex.fetchItem(item_id)
-                    if item:
-                        if item.ratingKey in current_item_ids:
-                            already_in_collection.append(str(item_id))
-                        else:
-                            items_to_add.append(item)
-                    else:
-                        not_found.append(str(item_id))
-                except Exception as e:
-                    not_found.append(str(item_id))
-        
-        # If we have item titles, search for them with exact matching
-        if item_titles and len(item_titles) > 0:
-            if not library:
-                # This could happen if we found the collection by ID
-                # Try to determine which library the collection belongs to
-                for section in plex.library.sections():
-                    if section.type == 'movie' or section.type == 'show':
-                        try:
-                            for c in section.collections():
-                                if c.ratingKey == collection.ratingKey:
-                                    library = section
-                                    break
-                            if library:
-                                break
-                        except:
-                            continue
-                
-                if not library:
-                    return json.dumps({"error": "Could not determine which library to search in"}, indent=4)
-            
-            for title in item_titles:
-                # Search for the media item with exact matching
-                search_results = library.search(title=title)
-                
-                if search_results:
-                    # Check for exact title match (case insensitive)
-                    exact_matches = [item for item in search_results if item.title.lower() == title.lower()]
-                    
-                    if exact_matches:
-                        item = exact_matches[0]
-                        if item.ratingKey in current_item_ids:
-                            already_in_collection.append(title)
-                        else:
-                            items_to_add.append(item)
-                    else:
-                        # No exact match, collect possible matches
-                        possible_matches = []
-                        for item in search_results:
-                            possible_matches.append({
-                                "title": item.title,
-                                "id": item.ratingKey,
-                                "type": item.type,
-                                "year": item.year if hasattr(item, 'year') and item.year else None
-                            })
-                        
-                        not_found.append({
-                            "title": title,
-                            "possible_matches": possible_matches
-                        })
-                else:
-                    not_found.append(title)
-        
-        # If we have possible matches but no items to add, return the possible matches
-        if not items_to_add and any(isinstance(item, dict) for item in not_found):
-            possible_matches_response = []
-            for item in not_found:
-                if isinstance(item, dict) and "possible_matches" in item:
-                    for match in item["possible_matches"]:
-                        if match not in possible_matches_response:
-                            possible_matches_response.append(match)
-            
-            return json.dumps(possible_matches_response, indent=4)
-        
-        # If no items to add and no possible matches
-        if not items_to_add and not already_in_collection:
-            return json.dumps({"error": "No matching media items found to add to the collection"}, indent=4)
-        
-        # Add items to the collection
-        if items_to_add:
-            collection.addItems(items_to_add)
+        current = {item.ratingKey for item in collection.items()}
+        new_items = [item for item in items if item.ratingKey not in current]
+        if new_items:
+            collection.addItems(new_items)
         
         return json.dumps({
-            "added": True,
+            "added": bool(new_items),
             "title": collection.title,
-            "items_added": [item.title for item in items_to_add],
-            "items_already_in_collection": already_in_collection,
-            "items_not_found": [item for item in not_found if not isinstance(item, dict)],
-            "total_items": len(collection.items())
+            "items_added": [item.title for item in new_items],
+            "items_already_in_collection": [item.title for item in items if item.ratingKey in current],
+            **unresolved,
+            "total_items": len(current) + len({item.ratingKey for item in new_items})
         }, indent=4)
     except Exception as e:
-        return json.dumps({"error": str(e)}, indent=4)
+        return failure(str(e))
 
-@mcp.tool()
-async def collection_remove_from(collection_title: str = None, collection_id: int = None, library_name: str = None, item_titles: List[str] = None) -> str:
+
+@mcp.tool(annotations=DESTRUCTIVE)
+def collection_remove_from(collection_title: str = None, collection_id: int = None, library_name: str = None, item_titles: List[str] = None, item_ids: List[int] = None) -> str:
     """Remove items from a collection.
     
     Args:
@@ -397,128 +132,40 @@ async def collection_remove_from(collection_title: str = None, collection_id: in
         collection_id: ID of the collection to remove from (optional if collection_title is provided)
         library_name: Name of the library containing the collection (required if using collection_title)
         item_titles: List of media titles to remove from the collection
+        item_ids: List of media IDs to remove; use it when several items share a title
     """
     try:
+        if not item_titles and not item_ids:
+            return failure("Either item_titles or item_ids must be provided")
         plex = connect_to_plex()
+        collection, problem = find_collection(plex, collection_id, collection_title, library_name)
+        if problem:
+            return problem
         
-        # Validate that at least one identifier is provided
-        if not collection_id and not collection_title:
-            return json.dumps({"error": "Either collection_id or collection_title must be provided"}, indent=4)
+        current = collection.items()
+        items, missing, problem = pick_members(current, item_ids, item_titles)
+        if problem:
+            return problem
+        if not items:
+            return failure("No matching items found in the collection to remove",
+                           collection_title=collection.title, collection_id=collection.ratingKey,
+                           current_items=[{"title": i.title, "type": i.type, "id": i.ratingKey} for i in current])
         
-        if not item_titles or len(item_titles) == 0:
-            return json.dumps({"error": "At least one item title must be provided to remove"}, indent=4)
-        
-        # Find the collection
-        collection = None
-        
-        # If collection_id is provided, use it to directly fetch the collection
-        if collection_id:
-            try:
-                # Try fetching by ratingKey first
-                try:
-                    collection = plex.fetchItem(collection_id)
-                except:
-                    # If that fails, try finding by key in all libraries
-                    collection = None
-                    for section in plex.library.sections():
-                        if section.type in ['movie', 'show']:
-                            try:
-                                for c in section.collections():
-                                    if c.ratingKey == collection_id:
-                                        collection = c
-                                        break
-                                if collection:
-                                    break
-                            except:
-                                continue
-                
-                if not collection:
-                    return json.dumps({"error": f"Collection with ID '{collection_id}' not found"}, indent=4)
-            except Exception as e:
-                return json.dumps({"error": f"Error fetching collection by ID: {str(e)}"}, indent=4)
-        else:
-            # If we get here, we're searching by title
-            if not library_name:
-                return json.dumps({"error": "Library name is required when removing items by collection title"}, indent=4)
-            
-            # Find the library
-            try:
-                library = plex.library.section(library_name)
-            except NotFound:
-                return json.dumps({"error": f"Library '{library_name}' not found"}, indent=4)
-            
-            # Find matching collections
-            matching_collections = [c for c in library.collections() if c.title.lower() == collection_title.lower()]
-            
-            if not matching_collections:
-                return json.dumps({"error": f"Collection '{collection_title}' not found in library '{library_name}'"}, indent=4)
-            
-            # If multiple matching collections, return list of matches with IDs
-            if len(matching_collections) > 1:
-                matches = []
-                for c in matching_collections:
-                    matches.append({
-                        "title": c.title,
-                        "id": c.ratingKey,
-                        "library": library_name,
-                        "item_count": c.childCount if hasattr(c, 'childCount') else len(c.items())
-                    })
-                
-                # Return as a direct array like playlist_list
-                return json.dumps(matches, indent=4)
-            
-            collection = matching_collections[0]
-        
-        # Get current items in the collection
-        collection_items = collection.items()
-        
-        # Find items to remove
-        items_to_remove = []
-        not_found = []
-        
-        for title in item_titles:
-            found = False
-            for item in collection_items:
-                if item.title.lower() == title.lower():
-                    items_to_remove.append(item)
-                    found = True
-                    break
-            if not found:
-                not_found.append(title)
-        
-        if not items_to_remove:
-            # No items found to remove, return the current collection contents
-            current_items = []
-            for item in collection_items:
-                current_items.append({
-                    "title": item.title,
-                    "type": item.type,
-                    "id": item.ratingKey
-                })
-            
-            return json.dumps({
-                "error": "No matching items found in the collection to remove",
-                "collection_title": collection.title,
-                "collection_id": collection.ratingKey,
-                "current_items": current_items
-            }, indent=4)
-        
-        # Remove items from the collection
-        collection.removeItems(items_to_remove)
-        
+        collection.removeItems(items)
         return json.dumps({
             "removed": True,
             "title": collection.title,
-            "items_removed": [item.title for item in items_to_remove],
-            "items_not_found": not_found,
-            "remaining_items": len(collection.items())
+            "items_removed": [item.title for item in items],
+            "items_not_found": missing,
+            "remaining_items": len(current) - len({item.ratingKey for item in items})
         }, indent=4)
     except Exception as e:
-        return json.dumps({"error": str(e)}, indent=4)
+        return failure(str(e))
 
-@mcp.tool()
-async def collection_delete(collection_title: str = None, collection_id: int = None, library_name: str = None) -> str:
-    """Delete a collection.
+
+@mcp.tool(annotations=DESTRUCTIVE)
+def collection_delete(collection_title: str = None, collection_id: int = None, library_name: str = None) -> str:
+    """Delete a collection. The media it contains is kept.
     
     Args:
         collection_title: Title of the collection to delete (optional if collection_id is provided)
@@ -527,95 +174,18 @@ async def collection_delete(collection_title: str = None, collection_id: int = N
     """
     try:
         plex = connect_to_plex()
-        
-        # Validate that at least one identifier is provided
-        if not collection_id and not collection_title:
-            return json.dumps({"error": "Either collection_id or collection_title must be provided"}, indent=4)
-        
-        # If collection_id is provided, use it to directly fetch the collection
-        if collection_id:
-            try:
-                # Try fetching by ratingKey first
-                try:
-                    collection = plex.fetchItem(collection_id)
-                except:
-                    # If that fails, try finding by key in all libraries
-                    collection = None
-                    for section in plex.library.sections():
-                        if section.type in ['movie', 'show']:
-                            try:
-                                for c in section.collections():
-                                    if c.ratingKey == collection_id:
-                                        collection = c
-                                        break
-                                if collection:
-                                    break
-                            except:
-                                continue
-                
-                if not collection:
-                    return json.dumps({"error": f"Collection with ID '{collection_id}' not found"}, indent=4)
-                
-                # Get the collection title to return in the message
-                collection_title_to_return = collection.title
-                
-                # Delete the collection
-                collection.delete()
-                
-                # Return a simple object with the result
-                return json.dumps({
-                    "deleted": True,
-                    "title": collection_title_to_return
-                }, indent=4)
-            except Exception as e:
-                return json.dumps({"error": f"Error fetching collection by ID: {str(e)}"}, indent=4)
-        
-        # If we get here, we're searching by title
-        if not library_name:
-            return json.dumps({"error": "Library name is required when deleting by collection title"}, indent=4)
-        
-        # Find the library
-        try:
-            library = plex.library.section(library_name)
-        except NotFound:
-            return json.dumps({"error": f"Library '{library_name}' not found"}, indent=4)
-        
-        # Find matching collections
-        matching_collections = [c for c in library.collections() if c.title.lower() == collection_title.lower()]
-        
-        if not matching_collections:
-            return json.dumps({"error": f"Collection '{collection_title}' not found in library '{library_name}'"}, indent=4)
-        
-        # If multiple matching collections, return list of matches with IDs
-        if len(matching_collections) > 1:
-            matches = []
-            for c in matching_collections:
-                matches.append({
-                    "title": c.title,
-                    "id": c.ratingKey,
-                    "library": library_name,
-                    "item_count": c.childCount if hasattr(c, 'childCount') else len(c.items())
-                })
-            
-            # Return as a direct array like playlist_list
-            return json.dumps(matches, indent=4)
-        
-        collection = matching_collections[0]
-        collection_title_to_return = collection.title
-        
-        # Delete the collection
+        collection, problem = find_collection(plex, collection_id, collection_title, library_name)
+        if problem:
+            return problem
+        title = collection.title
         collection.delete()
-        
-        # Return a simple object with the result
-        return json.dumps({
-            "deleted": True,
-            "title": collection_title_to_return
-        }, indent=4)
+        return json.dumps({"deleted": True, "title": title}, indent=4)
     except Exception as e:
-        return json.dumps({"error": str(e)}, indent=4)
+        return failure(str(e))
 
-@mcp.tool()
-async def collection_edit(collection_title: str = None, collection_id: int = None, library_name: str = None, 
+
+@mcp.tool(annotations=DESTRUCTIVE)
+def collection_edit(collection_title: str = None, collection_id: int = None, library_name: str = None, 
                       new_title: str = None, new_sort_title: str = None,
                       new_summary: str = None, new_content_rating: str = None,
                       new_labels: List[str] = None, add_labels: List[str] = None,
@@ -640,130 +210,83 @@ async def collection_edit(collection_title: str = None, collection_id: int = Non
         poster_url: URL to a new poster image
         background_path: Path to a new background/art image file
         background_url: URL to a new background/art image
-        new_advanced_settings: Dictionary of advanced settings to apply
+        new_advanced_settings: Plex preference IDs and values, e.g. {"collectionMode": 2, "collectionSort": 1}
     """
     try:
         plex = connect_to_plex()
         
-        # Validate that at least one identifier is provided
-        if not collection_id and not collection_title:
-            return json.dumps({"error": "Either collection_id or collection_title must be provided"}, indent=4)
+        collection, problem = find_collection(plex, collection_id, collection_title, library_name)
+        if problem:
+            return problem
         
-        # Find the collection
-        collection = None
-        
-        # If collection_id is provided, use it to directly fetch the collection
-        if collection_id:
-            try:
-                # Try fetching by ratingKey first
-                try:
-                    collection = plex.fetchItem(collection_id)
-                except:
-                    # If that fails, try finding by key in all libraries
-                    collection = None
-                    for section in plex.library.sections():
-                        if section.type in ['movie', 'show']:
-                            try:
-                                for c in section.collections():
-                                    if c.ratingKey == collection_id:
-                                        collection = c
-                                        break
-                                if collection:
-                                    break
-                            except:
-                                continue
-                
-                if not collection:
-                    return json.dumps({"error": f"Collection with ID '{collection_id}' not found"}, indent=4)
-            except Exception as e:
-                return json.dumps({"error": f"Error fetching collection by ID: {str(e)}"}, indent=4)
-        else:
-            # If we get here, we're searching by title
-            if not library_name:
-                return json.dumps({"error": "Library name is required when editing by collection title"}, indent=4)
-            
-            # Find the library
-            try:
-                library = plex.library.section(library_name)
-            except NotFound:
-                return json.dumps({"error": f"Library '{library_name}' not found"}, indent=4)
-            
-            # Find matching collections
-            matching_collections = [c for c in library.collections() if c.title.lower() == collection_title.lower()]
-            
-            if not matching_collections:
-                return json.dumps({"error": f"Collection '{collection_title}' not found in library '{library_name}'"}, indent=4)
-            
-            # If multiple matching collections, return list of matches with IDs
-            if len(matching_collections) > 1:
-                matches = []
-                for c in matching_collections:
-                    matches.append({
-                        "title": c.title,
-                        "id": c.ratingKey,
-                        "library": library_name,
-                        "item_count": c.childCount if hasattr(c, 'childCount') else len(c.items())
-                    })
-                
-                # Return as a direct array like playlist_list
-                return json.dumps(matches, indent=4)
-            
-            collection = matching_collections[0]
+        # Reject unsafe artwork before changing anything
+        if poster_path:
+            poster_path = safety.image_file(poster_path)
+        elif poster_url:
+            safety.image_url(poster_url)
+        if background_path:
+            background_path = safety.image_file(background_path)
+        elif background_url:
+            safety.image_url(background_url)
         
         # Track changes
         changes = []
         
         # Edit basic attributes
-        edit_params = {}
+        edits = []
         
         if new_title is not None and new_title != collection.title:
-            edit_params['title'] = new_title
+            edits.append((collection.editTitle, new_title))
             changes.append(f"title to '{new_title}'")
         
         if new_sort_title is not None:
             current_sort = getattr(collection, 'titleSort', '')
             if new_sort_title != current_sort:
-                edit_params['titleSort'] = new_sort_title
+                edits.append((collection.editSortTitle, new_sort_title))
                 changes.append(f"sort title to '{new_sort_title}'")
         
         if new_summary is not None:
             current_summary = getattr(collection, 'summary', '')
             if new_summary != current_summary:
-                edit_params['summary'] = new_summary
+                edits.append((collection.editSummary, new_summary))
                 changes.append("summary")
         
         if new_content_rating is not None:
             current_rating = getattr(collection, 'contentRating', '')
             if new_content_rating != current_rating:
-                edit_params['contentRating'] = new_content_rating
+                edits.append((collection.editContentRating, new_content_rating))
                 changes.append(f"content rating to '{new_content_rating}'")
         
-        # Apply the basic edits if any parameters were set
-        if edit_params:
-            collection.edit(**edit_params)
+        # Send the basic edits together. These methods use the field names Plex expects
+        # ("title.value"); edit(title=...) would be accepted but have no effect.
+        if edits:
+            collection.batchEdits()
+            for edit_field, value in edits:
+                edit_field(value)
+            collection.saveEdits()
         
         # Handle labels
-        current_labels = getattr(collection, 'labels', [])
+        current_labels = {label.tag.casefold(): label.tag for label in getattr(collection, 'labels', [])}
         
         if new_labels is not None:
             # Replace all labels
-            collection.removeLabel(current_labels)
-            if new_labels:
-                collection.addLabel(new_labels)
-            changes.append("labels completely replaced")
+            wanted = {label.casefold() for label in new_labels}
+            to_remove = [tag for key, tag in current_labels.items() if key not in wanted]
+            to_add = [label for label in new_labels if label.casefold() not in current_labels]
         else:
-            # Handle adding and removing individual labels
-            if add_labels:
-                for label in add_labels:
-                    if label not in current_labels:
-                        collection.addLabel(label)
-                changes.append(f"added labels: {', '.join(add_labels)}")
-            
-            if remove_labels:
-                for label in remove_labels:
-                    if label in current_labels:
-                        collection.removeLabel(label)
-                changes.append(f"removed labels: {', '.join(remove_labels)}")
+            to_remove = [current_labels[label.casefold()] for label in remove_labels or []
+                         if label.casefold() in current_labels]
+            to_add = [label for label in add_labels or [] if label.casefold() not in current_labels]
+        
+        if to_remove:
+            collection.removeLabel(to_remove)
+            changes.append(f"removed labels: {', '.join(to_remove)}")
+        if to_add:
+            if to_remove:
+                # addLabel resends the labels it has loaded, which would restore the removed ones
+                collection.reload()
+            collection.addLabel(to_add)
+            changes.append(f"added labels: {', '.join(to_add)}")
         
         # Handle artwork
         if poster_path:
@@ -782,14 +305,14 @@ async def collection_edit(collection_title: str = None, collection_id: int = Non
         
         # Handle advanced settings
         if new_advanced_settings:
-            for key, value in new_advanced_settings.items():
-                try:
-                    setattr(collection, key, value)
-                    changes.append(f"advanced setting '{key}'")
-                except Exception as setting_error:
-                    return json.dumps({
-                        "error": f"Error setting advanced parameter '{key}': {str(setting_error)}"
-                    }, indent=4)
+            try:
+                collection.editAdvanced(**new_advanced_settings)
+                changes.extend(f"advanced setting '{key}'" for key in new_advanced_settings)
+            except Exception as setting_error:
+                return json.dumps({
+                    "status": "error", "message": f"Error setting advanced settings: {str(setting_error)}",
+                    "changes_already_made": changes
+                }, indent=4)
         
         if not changes:
             return json.dumps({"updated": False, "message": "No changes made to the collection"}, indent=4)
@@ -803,4 +326,4 @@ async def collection_edit(collection_title: str = None, collection_id: int = Non
             "changes": changes
         }, indent=4)
     except Exception as e:
-        return json.dumps({"error": str(e)}, indent=4)
+        return json.dumps({"status": "error", "message": str(e)}, indent=4)

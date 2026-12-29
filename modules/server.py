@@ -1,12 +1,11 @@
-from modules import mcp, connect_to_plex
-import os
-from typing import Dict, List, Any, Optional
+from modules import mcp, connect_to_plex, DESTRUCTIVE, READ_ONLY, WRITE
 import json
 import asyncio
-import requests
+from modules.lookup import failure, find_section
+from modules.safety import redact
 
-@mcp.tool()
-async def server_get_plex_logs(num_lines: int = 100, log_type: str = "server", start_line: int = None, list_files: bool = False, search_term: str = None) -> str:
+@mcp.tool(annotations=READ_ONLY)
+def server_get_plex_logs(num_lines: int = 100, log_type: str = "server", start_line: int = None, list_files: bool = False, search_term: str = None) -> str:
     """Get Plex server logs.
     
     Args:
@@ -21,19 +20,10 @@ async def server_get_plex_logs(num_lines: int = 100, log_type: str = "server", s
     """
     try:
         import zipfile
-        import io
         import tempfile
-        import os
-        import shutil
-        import traceback
-        import fnmatch
         
         plex = connect_to_plex()
             
-        # Download logs from the Plex server
-        # This returns a path to a zip file or raw zip data
-        logs_path_or_data = plex.downloadLogs()
-        
         # Function to process the zip file
         def process_zip(zip_ref):
             all_files = zip_ref.namelist()
@@ -96,7 +86,7 @@ async def server_get_plex_logs(num_lines: int = 100, log_type: str = "server", s
 
             # Read the file
             with zip_ref.open(log_file_path) as f:
-                content = f.read().decode('utf-8', errors='ignore')
+                content = redact(f.read().decode('utf-8', errors='ignore'), plex._token)
                 
             lines = content.splitlines()
             total_lines = len(lines)
@@ -145,42 +135,20 @@ async def server_get_plex_logs(num_lines: int = 100, log_type: str = "server", s
             return f"Log: {log_file_path} ({range_desc} of {total_lines}):\n\n" + "\n".join(result_lines)
 
 
-        # Handle zipfile content based on what we received
-        if isinstance(logs_path_or_data, str) and os.path.exists(logs_path_or_data) and logs_path_or_data.endswith('.zip'):
-            # We received a path to a zip file
+        # The working directory may be read-only (as in the Docker image)
+        with tempfile.TemporaryDirectory() as directory:
+            logs_path = plex.downloadLogs(savepath=directory)
             try:
-                with zipfile.ZipFile(logs_path_or_data, 'r') as zip_ref:
-                    return process_zip(zip_ref)
-            finally:
-                # Clean up the downloaded zip if desired
-                try:
-                    os.remove(logs_path_or_data)
-                except:
-                    pass
-        else:
-            # We received the actual data or path to data - process in memory
-            if isinstance(logs_path_or_data, str):
-                # Check if it looks like a path but failed previous check?
-                # The mock/real connect_to_plex might return bytes or path.
-                # If it's a string and not a file, treat as bytes?
-                # Actually plexapi.downloadLogs() returns url or content? 
-                # Let's assume content if not file.
-                logs_path_or_data = logs_path_or_data.encode('utf-8')
-                
-            try:
-                # Create an in-memory zip file
-                zip_buffer = io.BytesIO(logs_path_or_data)
-                with zipfile.ZipFile(zip_buffer, 'r') as zip_ref:
+                with zipfile.ZipFile(logs_path, 'r') as zip_ref:
                     return process_zip(zip_ref)
             except zipfile.BadZipFile:
-                # If it's not a zip, maybe it's just raw text? Unlikely for downloadLogs
-                return f"Downloaded data is not a valid zip file. Length: {len(logs_path_or_data)}"
+                return failure("Plex did not return a valid log archive.")
         
     except Exception as e:
-        return f"Error getting Plex logs: {str(e)}\n{traceback.format_exc()}"
+        return failure(f"Error getting Plex logs: {str(e)}")
 
-@mcp.tool()
-async def server_get_info() -> str:
+@mcp.tool(annotations=READ_ONLY)
+def server_get_info() -> str:
     """Get detailed information about the Plex server.
     
     Returns:
@@ -213,8 +181,8 @@ async def server_get_info() -> str:
     except Exception as e:
         return json.dumps({"status": "error", "message": str(e)}, indent=4)
 
-@mcp.tool()
-async def server_get_bandwidth(timespan: str = None, lan: str = None) -> str:
+@mcp.tool(annotations=READ_ONLY)
+def server_get_bandwidth(timespan: str = None, lan: str = None) -> str:
     """Get bandwidth statistics from the Plex server.
     
     Args:
@@ -225,53 +193,47 @@ async def server_get_bandwidth(timespan: str = None, lan: str = None) -> str:
         Dictionary containing bandwidth statistics
     """
     try:
+        kwargs = {}
+        if timespan:
+            valid_timespans = ['months', 'weeks', 'days', 'hours', 'seconds']
+            if timespan.lower() not in valid_timespans:
+                return failure(f"Invalid timespan. Choose from: {', '.join(valid_timespans)}")
+            kwargs['timespan'] = timespan.lower()
+        if lan is not None:
+            if lan.lower() not in ('true', 'false'):
+                return failure("lan must be true or false")
+            kwargs['lan'] = lan.lower() == 'true'
+        
         plex = connect_to_plex()
+        bandwidth_data = plex.bandwidth(**kwargs)
         
-        # Get bandwidth information
+        # Old statistics can refer to accounts and devices that Plex no longer lists
+        accounts = {account.id: account for account in plex.systemAccounts()}
+        devices = {device.id: device for device in plex.systemDevices()}
+        
         bandwidth_stats = []
-        
-        if hasattr(plex, 'bandwidth'):
-            # Prepare kwargs for bandwidth() call
-            kwargs = {}
-            
-            # Add timespan if provided
-            if timespan:
-                valid_timespans = ['months', 'weeks', 'days', 'hours', 'seconds']
-                if timespan.lower() in valid_timespans:
-                    kwargs['timespan'] = timespan.lower()
-            
-            # Add lan filter if provided
-            if lan is not None:
-                if lan.lower() == 'true':
-                    kwargs['lan'] = True
-                elif lan.lower() == 'false':
-                    kwargs['lan'] = False
-            
-            # Call bandwidth with the constructed kwargs
-            bandwidth_data = plex.bandwidth(**kwargs)
-            
-            for bandwidth in bandwidth_data:
-                # Each bandwidth object has properties like accountID, at, bytes, deviceID, lan, timespan
-                stats = {
-                    "account": bandwidth.account().name if bandwidth.account() and hasattr(bandwidth.account(), 'name') else None,
-                    "device_id": bandwidth.deviceID if hasattr(bandwidth, 'deviceID') else None,
-                    "device_name": bandwidth.device().name if bandwidth.device() and hasattr(bandwidth.device(), 'name') else None,
-                    "platform": bandwidth.device().platform if bandwidth.device() and hasattr(bandwidth.device(), 'platform') else None,
-                    "client_identifier": bandwidth.device().clientIdentifier if bandwidth.device() and hasattr(bandwidth.device(), 'clientIdentifier') else None,
-                    "at": str(bandwidth.at) if hasattr(bandwidth, 'at') else None,
-                    "bytes": bandwidth.bytes if hasattr(bandwidth, 'bytes') else None,
-                    "is_local": bandwidth.lan if hasattr(bandwidth, 'lan') else None,
-                    "timespan (seconds)": bandwidth.timespan if hasattr(bandwidth, 'timespan') else None
-                }
-                bandwidth_stats.append(stats)
+        for bandwidth in bandwidth_data:
+            account = accounts.get(bandwidth.accountID)
+            device = devices.get(bandwidth.deviceID)
+            bandwidth_stats.append({
+                "account": getattr(account, 'name', None),
+                "device_id": bandwidth.deviceID,
+                "device_name": getattr(device, 'name', None),
+                "platform": getattr(device, 'platform', None),
+                "client_identifier": getattr(device, 'clientIdentifier', None),
+                "at": str(bandwidth.at),
+                "bytes": bandwidth.bytes,
+                "is_local": bandwidth.lan,
+                "timespan (seconds)": bandwidth.timespan
+            })
         
         # Format bandwidth information as JSON
         return json.dumps({"status": "success", "data": bandwidth_stats}, indent=4)
     except Exception as e:
         return json.dumps({"status": "error", "message": str(e)}, indent=4)
 
-@mcp.tool()
-async def server_get_current_resources() -> str:
+@mcp.tool(annotations=READ_ONLY)
+def server_get_current_resources() -> str:
     """Get resource usage information from the Plex server.
     
     Returns:
@@ -303,8 +265,8 @@ async def server_get_current_resources() -> str:
     except Exception as e:
         return json.dumps({"status": "error", "message": str(e)}, indent=4)
 
-@mcp.tool()
-async def server_get_butler_tasks() -> str:
+@mcp.tool(annotations=READ_ONLY)
+def server_get_butler_tasks() -> str:
     """Get information about Plex Butler tasks.
     
     Returns:
@@ -321,15 +283,12 @@ async def server_get_butler_tasks() -> str:
         url = f"{base_url}/butler"
         headers = {'X-Plex-Token': token, 'Accept': 'application/xml'}
         
-        # Disable SSL verification if using https
-        verify = False if base_url.startswith('https') else True
-        
-        response = requests.get(url, headers=headers, verify=verify)
+        # Reuse the Plex session so TLS is verified like every other request
+        response = plex._session.get(url, headers=headers, timeout=30)
         
         if response.status_code == 200:
             # Parse the XML response
             import xml.etree.ElementTree as ET
-            from xml.dom import minidom
             
             try:
                 # Try to parse as XML first
@@ -367,84 +326,64 @@ async def server_get_butler_tasks() -> str:
             }, indent=4)
             
     except Exception as e:
-        import traceback
         return json.dumps({
             "status": "error", 
-            "message": str(e),
-            "traceback": traceback.format_exc()
+            "message": str(e)
         }, indent=4)
 
-@mcp.tool()
+MAX_ALERT_SECONDS = 120
+MAX_ALERTS = 500
+
+
+@mcp.tool(annotations=READ_ONLY)
 async def server_get_alerts(timeout: int = 15) -> str:
     """Get real-time alerts from the Plex server by listening on a websocket.
     
     Args:
-        timeout: Number of seconds to listen for alerts (default: 15)
+        timeout: Number of seconds to listen for alerts, from 1 to 120 (default: 15)
     
     Returns:
         Dictionary containing server alerts and their details
     """
     try:
-        plex = connect_to_plex()
+        if not 1 <= timeout <= MAX_ALERT_SECONDS:
+            return failure(f"timeout must be between 1 and {MAX_ALERT_SECONDS} seconds")
+        plex = await asyncio.to_thread(connect_to_plex)
         
-        # Collection for alerts
         alerts_data = []
+        errors = []
         
-        # Define callback function to process alerts
+        # Called with the notification container, e.g.
+        # {"type": "playing", "size": 1, "PlaySessionStateNotification": [...]}
         def alert_callback(data):
-            # Print the raw data to help with debugging
-            print(f"Raw alert data received: {data}")
-            
-            try:
-                # Extract alert information from the raw notification data
-                # Assuming data is a list/tuple with at least 3 elements as indicated by the log statement
-                # Format is likely [type, title, description] or similar
-                alert_type = data[0] if len(data) > 0 else "Unknown"
-                alert_title = data[1] if len(data) > 1 else "Unknown"
-                alert_description = data[2] if len(data) > 2 else "No description"
-                
-                # Create a simplified single-line text representation of the alert
-                alert_text = f"ALERT: {alert_type} - {alert_title} - {alert_description}"
-                
-                # Print to console in real-time
-                print(alert_text)
-                
-                # Store alert info for JSON response
-                alert_info = {
-                    "type": alert_type,
-                    "title": alert_title,
-                    "description": alert_description,
-                    "text": alert_text,
-                    "raw_data": data  # Include the raw data for complete information
-                }
-                alerts_data.append(alert_info)
-            except Exception as e:
-                print(f"Error processing alert data: {e}")
-                # Still try to store some information even if processing fails
-                alerts_data.append({
-                    "error": str(e),
-                    "raw_data": str(data)
-                })
+            if len(alerts_data) >= MAX_ALERTS:
+                return
+            alerts_data.append({
+                "type": data.get("type", "unknown"),
+                "details": {k: v for k, v in data.items() if k not in ("type", "size")}
+            })
         
-        print(f"Starting alert listener for {timeout} seconds...")
+        # Nothing may be printed here: stdout carries the protocol over stdio
+        listener = plex.startAlertListener(alert_callback, lambda error: errors.append(str(error)))
+        try:
+            await asyncio.sleep(timeout)
+        finally:
+            if listener._ws is not None:
+                # Closing waits for the server to answer
+                await asyncio.to_thread(listener.stop)
         
-        # Start the alert listener
-        listener = plex.startAlertListener(alert_callback)
-        
-        # Wait for the specified timeout period
-        await asyncio.sleep(timeout)
-        
-        # Stop the listener
-        listener.stop()
-        print(f"Alert listener stopped after {timeout} seconds.")
+        if errors and not alerts_data:
+            return json.dumps({"status": "error",
+                               "message": redact(f"Alert connection failed: {errors[0]}", plex._token)}, indent=4)
         
         # Format alerts as JSON
-        return json.dumps({"status": "success", "data": alerts_data}, indent=4)
+        return json.dumps({"status": "success", "data": alerts_data,
+                           **({"truncated": True} if len(alerts_data) >= MAX_ALERTS else {})}, indent=4)
     except Exception as e:
         return json.dumps({"status": "error", "message": str(e)}, indent=4)
 
-@mcp.tool()
-async def server_run_butler_task(task_name: str) -> str:
+@mcp.tool(annotations=DESTRUCTIVE)
+def server_run_butler_task(task_name: str) -> str:
     """Manually run a specific Plex Butler task now.
     
     Args:
@@ -462,6 +401,14 @@ async def server_run_butler_task(task_name: str) -> str:
         # 'OptimizeDatabase', 'RefreshLocalMedia', 'RefreshPeriodicMetadata', 
         # 'RefreshLibraries', 'UpgradeMediaAnalysis'
         
+        # The name becomes part of the URL, so accept only tasks Plex itself lists
+        valid_tasks = [task.name for task in plex.butlerTasks()]
+        if task_name not in valid_tasks:
+            return json.dumps({
+                "status": "error",
+                "message": f"Unknown butler task. Valid tasks are: {', '.join(valid_tasks)}"
+            }, indent=4)
+        
         # Make a direct API call to run the butler task
         base_url = plex._baseurl
         token = plex._token
@@ -470,14 +417,8 @@ async def server_run_butler_task(task_name: str) -> str:
         url = f"{base_url}/butler/{task_name}"
         headers = {'X-Plex-Token': token}
         
-        # Disable SSL verification if using https
-        verify = False if base_url.startswith('https') else True
-        
-        print(f"Running butler task: {task_name}")
-        response = requests.post(url, headers=headers, verify=verify)
-        
-        print(f"Response status: {response.status_code}")
-        print(f"Response text: {response.text}")
+        # Reuse the Plex session so TLS is verified like every other request
+        response = plex._session.post(url, headers=headers, timeout=30)
         
         # Add 202 Accepted to the list of successful status codes
         if response.status_code in [200, 201, 202, 204]:
@@ -505,15 +446,13 @@ async def server_run_butler_task(task_name: str) -> str:
             }, indent=4)
             
     except Exception as e:
-        import traceback
         return json.dumps({
             "status": "error", 
-            "message": str(e),
-            "traceback": traceback.format_exc()
+            "message": str(e)
         }, indent=4)
 
-@mcp.tool()
-async def server_empty_trash(library_name: str = None) -> str:
+@mcp.tool(annotations=DESTRUCTIVE)
+def server_empty_trash(library_name: str = None) -> str:
     """Empty trash for a specific library or all libraries.
     
     This permanently deletes all items that have been marked for deletion.
@@ -527,21 +466,10 @@ async def server_empty_trash(library_name: str = None) -> str:
     try:
         plex = connect_to_plex()
         
-        if library_name:
-            # Find the specific library
-            all_sections = plex.library.sections()
-            target_section = None
-            
-            for section in all_sections:
-                if section.title.lower() == library_name.lower():
-                    target_section = section
-                    break
-            
-            if not target_section:
-                return json.dumps({
-                    "status": "error",
-                    "message": f"Library '{library_name}' not found. Available libraries: {', '.join([s.title for s in all_sections])}"
-                }, indent=4)
+        if library_name is not None:  # An empty name must not mean every library
+            target_section, problem = find_section(plex, library_name)
+            if problem:
+                return problem
             
             # Empty trash for the specific library
             target_section.emptyTrash()
@@ -563,8 +491,8 @@ async def server_empty_trash(library_name: str = None) -> str:
             "message": f"Error emptying trash: {str(e)}"
         }, indent=4)
 
-@mcp.tool()
-async def server_optimize_database() -> str:
+@mcp.tool(annotations=WRITE)
+def server_optimize_database() -> str:
     """Optimize the Plex database.
     
     This runs database optimization to improve performance and reduce database size.
@@ -589,8 +517,8 @@ async def server_optimize_database() -> str:
             "message": f"Error optimizing database: {str(e)}"
         }, indent=4)
 
-@mcp.tool()
-async def server_clean_bundles() -> str:
+@mcp.tool(annotations=DESTRUCTIVE)
+def server_clean_bundles() -> str:
     """Clean unused media bundles.
     
     This removes unused media bundles (metadata, artwork) that are no longer associated with any media items.

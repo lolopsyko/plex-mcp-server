@@ -1,16 +1,29 @@
-from modules import mcp, connect_to_plex
-from plexapi.server import PlexServer # type: ignore
-import os
+from modules import mcp, connect_to_plex, READ_ONLY
 import json
 import time
 import requests
 import asyncio
 from modules.profiles import server_for_user, ProfileAccessError
-from datetime import datetime, timedelta
-from typing import Dict, List, Optional, Any, Union
+from datetime import datetime
+from typing import Dict, Any
 
-@mcp.tool()
-async def user_search_users(search_term: str = None) -> str:
+def _shared_libraries(plex, user):
+    """Titles of this server's libraries shared with a user, or None without access."""
+    for share in getattr(user, 'servers', None) or []:
+        if share.machineIdentifier == plex.machineIdentifier:
+            # Plex lists every library here, and flags the shared ones
+            return [section.title for section in share.sections() if share.allLibraries or section.shared]
+    return None
+
+
+def _named(user, name):
+    """Whether name is a user's username or, for managed users, their profile title."""
+    return any((value or '').casefold() == name.strip().casefold()
+               for value in (getattr(user, 'username', None), getattr(user, 'title', None)) if value)
+
+
+@mcp.tool(annotations=READ_ONLY)
+def user_search_users(search_term: str = None) -> str:
     """Search for users with names, usernames, or emails containing the search term, or list all users if no search term is provided.
     
     Args:
@@ -32,9 +45,9 @@ async def user_search_users(search_term: str = None) -> str:
             # Search for users that match the search term
             found_users = []
             for user in all_users:
-                username = user.username.lower() if hasattr(user, 'username') else ''
-                email = user.email.lower() if hasattr(user, 'email') else ''
-                title = user.title.lower() if hasattr(user, 'title') else ''
+                username = (getattr(user, 'username', None) or '').lower()
+                email = (getattr(user, 'email', None) or '').lower()
+                title = (getattr(user, 'title', None) or '').lower()
                 
                 if (search_term.lower() in username or 
                     search_term.lower() in email or 
@@ -62,13 +75,7 @@ async def user_search_users(search_term: str = None) -> str:
                 
                 # Add servers this user has access to (for shared users)
                 if not is_owner and hasattr(user, 'servers'):
-                    sections = []
-                    for server in user.servers:
-                        if server.name == account.title or server.name == account.username:
-                            for section in server.sections():
-                                sections.append(section.title)
-                    
-                    user_data["libraries"] = sections if sections else []
+                    user_data["libraries"] = _shared_libraries(plex, user) or []
                 
                 result["users"].append(user_data)
             
@@ -100,10 +107,10 @@ async def user_search_users(search_term: str = None) -> str:
             
             return json.dumps(result)
     except Exception as e:
-        return json.dumps({"error": f"Error searching users: {str(e)}"})
+        return json.dumps({"status": "error", "message": f"Error searching users: {str(e)}"})
 
-@mcp.tool()
-async def user_list_all_users() -> str:
+@mcp.tool(annotations=READ_ONLY)
+def user_list_all_users() -> str:
     """List all users (owner, home users, and shared users) with their IDs and types.
     
     This is useful for getting the correct user IDs to filter watch history, especially for home users.
@@ -161,11 +168,11 @@ async def user_list_all_users() -> str:
         
         return json.dumps(result, indent=2)
     except Exception as e:
-        return json.dumps({"error": f"Error listing users: {str(e)}"})
+        return json.dumps({"status": "error", "message": f"Error listing users: {str(e)}"})
 
 
-@mcp.tool()
-async def user_get_info(username: str = None) -> str:
+@mcp.tool(annotations=READ_ONLY)
+def user_get_info(username: str = None) -> str:
     """Get detailed information about a specific Plex user.
     
     Args:
@@ -185,7 +192,6 @@ async def user_get_info(username: str = None) -> str:
                 "email": account.email,
                 "title": account.title,
                 "uuid": account.uuid,
-                "authToken": f"{account.authenticationToken[:5]}...{account.authenticationToken[-5:]} (truncated for security)",
                 "subscription": {
                     "active": account.subscriptionActive
                 }
@@ -201,12 +207,12 @@ async def user_get_info(username: str = None) -> str:
         # Search for the user in the friends list
         target_user = None
         for user in account.users():
-            if user.username == username:
+            if _named(user, username):
                 target_user = user
                 break
         
         if not target_user:
-            return json.dumps({"error": f"User '{username}' not found among shared users."})
+            return json.dumps({"status": "error", "message": f"User '{username}' not found among shared users."})
         
         # Format the output
         result = {
@@ -218,17 +224,9 @@ async def user_get_info(username: str = None) -> str:
         }
         
         # Add servers and sections this user has access to
-        if hasattr(target_user, 'servers'):
-            result["serverAccess"] = []
-            for server in target_user.servers:
-                if server.name == account.title or server.name == account.username:
-                    server_data = {
-                        "name": server.name,
-                        "libraries": []
-                    }
-                    for section in server.sections():
-                        server_data["libraries"].append(section.title)
-                    result["serverAccess"].append(server_data)
+        libraries = _shared_libraries(plex, target_user)
+        result["serverAccess"] = [] if libraries is None else [
+            {"name": plex.friendlyName, "libraries": libraries}]
         
         # Get user's devices if available
         if hasattr(target_user, 'devices') and callable(getattr(target_user, 'devices')):
@@ -253,52 +251,22 @@ async def user_get_info(username: str = None) -> str:
         
         return json.dumps(result)
     except Exception as e:
-        return json.dumps({"error": f"Error getting user info: {str(e)}"})
+        return json.dumps({"status": "error", "message": f"Error getting user info: {str(e)}"})
 
-@mcp.tool()
-async def user_get_on_deck(username: str = None) -> str:
+@mcp.tool(annotations=READ_ONLY)
+def user_get_on_deck(username: str = None) -> str:
     """Get on deck (in progress) media for a specific user.
     
     Args:
         username: Name of the user to get on-deck items for
     """
     try:
-        plex = connect_to_plex()
-        
-        # Try to switch to the user account to get their specific on-deck items
-        account = plex.myPlexAccount()
-        
-        if username is None or username.lower() == account.username.lower():
-            # This is the main account, use server directly
-            on_deck_items = plex.library.onDeck()
-        else:
-            # For a different user, we need to get access to their account
-            try:
-                account = plex.myPlexAccount()
-                
-                # Find the user in the shared users
-                target_user = None
-                for user in account.users():
-                    if user.username.lower() == username.lower() or user.title.lower() == username.lower():
-                        target_user = user
-                        break
-                
-                if not target_user:
-                    return json.dumps({"error": f"User '{username}' not found."})
-                
-                # For a shared user, try to switch to that user and get their on-deck items
-                # This requires admin privileges and may be limited by Plex server's capabilities
-                user_token = target_user.get_token(plex.machineIdentifier)
-                if not user_token:
-                    return json.dumps({"error": f"Unable to access on-deck items for user '{username}'. Token not available."})
-                
-                user_plex = PlexServer(plex._baseurl, user_token)
-                on_deck_items = user_plex.library.onDeck()
-            except Exception as user_err:
-                return json.dumps({"error": f"Error accessing user '{username}': {str(user_err)}"})
+        plex = server_for_user(connect_to_plex(), username=username)
+        on_deck_items = plex.library.onDeck()
         
         if not on_deck_items:
-            return json.dumps({"message": f"No on-deck items found for user '{username}'."})
+            who = f"user '{username}'" if username else "the configured account"
+            return json.dumps({"message": f"No on-deck items found for {who}."})
         
         result = {
             "username": username,
@@ -322,7 +290,7 @@ async def user_get_on_deck(username: str = None) -> str:
                 item_data["year"] = getattr(item, 'year', '')
             
             # Add progress information
-            if hasattr(item, 'viewOffset') and hasattr(item, 'duration'):
+            if getattr(item, 'viewOffset', None) is not None and getattr(item, 'duration', None):
                 progress_pct = (item.viewOffset / item.duration) * 100
                 
                 # Format as minutes:seconds
@@ -342,9 +310,59 @@ async def user_get_on_deck(username: str = None) -> str:
         
         return json.dumps(result)
     except Exception as e:
-        return json.dumps({"error": f"Error getting on-deck items: {str(e)}"})
+        return json.dumps({"status": "error", "message": f"Error getting on-deck items: {str(e)}"})
 
-@mcp.tool()
+def _continue_watching(limit, username, user_id):
+    items = server_for_user(connect_to_plex(), username=username, user_id=user_id).continueWatching()
+    if not items:
+        return json.dumps({
+            "status": "success",
+            "message": "No items to continue watching.",
+            "count": 0,
+            "items": []
+        })
+    
+    # Limit results
+    items = items[:limit]
+    
+    result = {
+        "status": "success",
+        "count": len(items),
+        "items": []
+    }
+    
+    for item in items:
+        media_type = getattr(item, 'type', 'unknown')
+        title = getattr(item, 'title', 'Unknown Title')
+        
+        item_data = {
+            "type": media_type,
+            "title": title,
+            "ratingKey": getattr(item, 'ratingKey', None)
+        }
+        
+        if media_type == 'episode':
+            item_data["show"] = getattr(item, 'grandparentTitle', 'Unknown Show')
+            item_data["season"] = getattr(item, 'parentIndex', '?')
+            item_data["episode"] = getattr(item, 'index', '?')
+        elif media_type == 'movie':
+            item_data["year"] = getattr(item, 'year', '')
+        
+        # Add progress information
+        if hasattr(item, 'viewOffset') and hasattr(item, 'duration') and item.duration:
+            progress_pct = (item.viewOffset / item.duration) * 100
+            remaining_ms = item.duration - item.viewOffset
+            remaining_mins = remaining_ms // 60000
+            
+            item_data["progress"] = round(progress_pct, 1)
+            item_data["remaining_minutes"] = remaining_mins
+        
+        result["items"].append(item_data)
+    
+    return json.dumps(result, indent=2)
+
+
+@mcp.tool(annotations=READ_ONLY)
 async def user_get_continue_watching(limit: int = 10, username: str = None, user_id: int = None) -> str:
     """Get items the user has partially watched and can continue.
     
@@ -363,65 +381,16 @@ async def user_get_continue_watching(limit: int = 10, username: str = None, user
     try:
         if limit <= 0:
             raise ProfileAccessError("limit must be positive")
-        def get_items():
-            plex = server_for_user(connect_to_plex(), username=username, user_id=user_id)
-            return plex.continueWatching()
-        items = await asyncio.to_thread(get_items)
-        
-        if not items:
-            return json.dumps({
-                "status": "success",
-                "message": "No items to continue watching.",
-                "count": 0,
-                "items": []
-            })
-        
-        # Limit results
-        items = items[:limit]
-        
-        result = {
-            "status": "success",
-            "count": len(items),
-            "items": []
-        }
-        
-        for item in items:
-            media_type = getattr(item, 'type', 'unknown')
-            title = getattr(item, 'title', 'Unknown Title')
-            
-            item_data = {
-                "type": media_type,
-                "title": title,
-                "ratingKey": getattr(item, 'ratingKey', None)
-            }
-            
-            if media_type == 'episode':
-                item_data["show"] = getattr(item, 'grandparentTitle', 'Unknown Show')
-                item_data["season"] = getattr(item, 'parentIndex', '?')
-                item_data["episode"] = getattr(item, 'index', '?')
-            elif media_type == 'movie':
-                item_data["year"] = getattr(item, 'year', '')
-            
-            # Add progress information
-            if hasattr(item, 'viewOffset') and hasattr(item, 'duration') and item.duration:
-                progress_pct = (item.viewOffset / item.duration) * 100
-                remaining_ms = item.duration - item.viewOffset
-                remaining_mins = remaining_ms // 60000
-                
-                item_data["progress"] = round(progress_pct, 1)
-                item_data["remaining_minutes"] = remaining_mins
-            
-            result["items"].append(item_data)
-        
-        return json.dumps(result, indent=2)
+        # Entirely in the thread: reading an item's attributes can query Plex too
+        return await asyncio.to_thread(_continue_watching, limit, username, user_id)
     except Exception as e:
         return json.dumps({
             "status": "error",
             "message": str(e) if isinstance(e, ProfileAccessError) else "Error getting continue watching for the selected profile"
         })
     
-@mcp.tool()
-async def user_get_watch_history(username: str = None, limit: int = 10, content_type: str = None, user_id: int = None) -> str:
+@mcp.tool(annotations=READ_ONLY)
+def user_get_watch_history(username: str = None, limit: int = 10, content_type: str = None, user_id: int = None) -> str:
     """Get recent watch history for a specific user.
     
     Args:
@@ -444,14 +413,12 @@ async def user_get_watch_history(username: str = None, limit: int = 10, content_
         # Determine which account ID to use
         target_account_id = None
         target_username = username
-        is_owner = False
         
         if user_id is not None:
             # User ID provided directly
             target_account_id = user_id
             # Check if this is the owner
             if user_id == account.id:
-                is_owner = True
                 target_username = account.username
                 # IMPORTANT: Owner's history uses accountID=1, not their real account ID
                 target_account_id = 1
@@ -465,17 +432,16 @@ async def user_get_watch_history(username: str = None, limit: int = 10, content_
             # Username provided (and not owner), need to look up the user
             target_user = None
             for user in account.users():
-                if user.username.lower() == username.lower() or (hasattr(user, 'title') and user.title.lower() == username.lower()):
+                if _named(user, username):
                     target_user = user
                     break
             
             if not target_user:
-                return json.dumps({"error": f"User '{username}' not found."})
+                return json.dumps({"status": "error", "message": f"User '{username}' not found."})
             
             target_account_id = target_user.id
         else:
             # Username is None (implying owner) OR username matches owner
-            is_owner = True
             target_username = account.username
             # IMPORTANT: Owner's history uses accountID=1, not their real account ID
             target_account_id = 1
@@ -566,10 +532,10 @@ async def user_get_watch_history(username: str = None, limit: int = 10, content_
         
         return json.dumps(result)
     except Exception as e:
-        return json.dumps({"error": f"Error getting watch history: {str(e)}"})
+        return json.dumps({"status": "error", "message": f"Error getting watch history: {str(e)}"})
 
-@mcp.tool()
-async def user_get_statistics(time_period: str = "last_24_hours", username: str = None) -> str:
+@mcp.tool(annotations=READ_ONLY)
+def user_get_statistics(time_period: str = "last_24_hours", username: str = None) -> str:
     """Get statistics about user watch activity over different time periods.
     
     Args:
@@ -595,7 +561,7 @@ async def user_get_statistics(time_period: str = "last_24_hours", username: str 
         }
         
         if time_period not in time_mapping:
-            return json.dumps({"error": f"Invalid time period. Choose from: {', '.join(time_mapping.keys())}"})
+            return json.dumps({"status": "error", "message": f"Invalid time period. Choose from: {', '.join(time_mapping.keys())}"})
         
         # Build the statistics URL
         params = time_mapping[time_period]
@@ -608,9 +574,9 @@ async def user_get_statistics(time_period: str = "last_24_hours", username: str 
         }
         
         # Make the request to get statistics
-        response = requests.get(stats_url, headers=headers)
+        response = requests.get(stats_url, headers=headers, timeout=30)
         if response.status_code != 200:
-            return json.dumps({"error": f"Failed to fetch statistics: HTTP {response.status_code}"})
+            return json.dumps({"status": "error", "message": f"Failed to fetch statistics: HTTP {response.status_code}"})
         
         data = response.json()
         
@@ -647,22 +613,22 @@ async def user_get_statistics(time_period: str = "last_24_hours", username: str 
             if username.lower() == account.username.lower():
                 # Find the owner's account ID in the account list
                 for acc in account_list:
-                    if acc.get('name').lower() == username.lower():
+                    if (acc.get('name') or '').lower() == username.lower():
                         target_account_id = acc.get('id')
                         break
             else:
                 # Check shared users
                 for user in account.users():
-                    if user.username.lower() == username.lower() or (hasattr(user, 'title') and user.title.lower() == username.lower()):
+                    if _named(user, username):
                         # Find this user's account ID in the account list
                         for acc in account_list:
-                            if acc.get('name').lower() == user.username.lower():
+                            if acc.get('id') == user.id or (acc.get('name') and _named(user, acc['name'])):
                                 target_account_id = acc.get('id')
                                 break
                         break
             
             if target_account_id is None:
-                return json.dumps({"error": f"User '{username}' not found in the statistics data."})
+                return json.dumps({"status": "error", "message": f"User '{username}' not found in the statistics data."})
         
         # Process the statistics data
         user_stats: Dict[int, Dict[str, Any]] = {}
@@ -764,4 +730,4 @@ async def user_get_statistics(time_period: str = "last_24_hours", username: str 
         
         return json.dumps(result)
     except Exception as e:
-        return json.dumps({"error": f"Error getting user statistics: {str(e)}"})
+        return json.dumps({"status": "error", "message": f"Error getting user statistics: {str(e)}"})

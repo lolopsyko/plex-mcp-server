@@ -1,7 +1,7 @@
 import argparse
 import sys
+import hmac
 import os
-import json
 import uvicorn # type: ignore
 from starlette.applications import Starlette # type: ignore
 from starlette.routing import Mount, Route # type: ignore
@@ -11,6 +11,8 @@ from mcp.server import Server # type: ignore
 from mcp.server.sse import SseServerTransport # type: ignore
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager # type: ignore
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser # type: ignore
+from mcp.server.auth.provider import AccessToken # type: ignore
 from starlette._utils import get_route_path
 from urllib.parse import urlsplit
 from starlette.requests import Request # type: ignore
@@ -33,97 +35,30 @@ env_loaded = init_environment()
 
 # Import the main mcp instance from modules
 import modules
-from modules import mcp, connect_to_plex
+from modules import mcp, safety
 from modules.auth import (
     oauth_config,
     validate_token,
     extract_bearer_token,
     get_protected_resource_metadata,
-    get_www_authenticate_header
+    get_www_authenticate_header,
+    token_scopes
 )
 
-# Import all tools to ensure they are registered with MCP
-# Library module functions
-from modules.library import (
-    library_list,
-    library_get_stats,
-    library_refresh,
-    library_scan,
-    library_get_details,
-    library_get_recently_added,
-    library_get_contents
-)
-# User module functions
-from modules.user import (
-    user_search_users,
-    user_list_all_users,
-    user_get_info,
-    user_get_on_deck,
-    user_get_continue_watching,
-    user_get_watch_history,
-    user_get_statistics
-)
-# Search module functions
-from modules.sessions import (
-    sessions_get_active,
-    sessions_get_media_playback_history
-)
-# Server module functions
-from modules.server import (
-    server_get_plex_logs,
-    server_get_info,
-    server_get_bandwidth,
-    server_get_current_resources,
-    server_get_butler_tasks,
-    server_get_alerts,
-    server_run_butler_task
-)
-# Playlist module functions
-from modules.playlist import (
-    playlist_list,
-    playlist_get_contents,
-    playlist_create,
-    playlist_delete,
-    playlist_add_to,
-    playlist_remove_from,
-    playlist_edit,
-    playlist_upload_poster,
-    playlist_copy_to_user,
-    playlist_get_smart_filter_options,
-    playlist_create_smart,
-    playlist_edit_smart_filters
-)
-# Collection module functions
-from modules.collection import (
-    collection_list,
-    collection_create,
-    collection_add_to,
-    collection_remove_from,
-    collection_edit
-)
-# Media module functions
-from modules.media import (
-    media_search,
-    media_get_details,
-    media_set_watched_status,
-    media_edit_metadata,
-    media_delete,
-    media_get_artwork,
-    media_set_artwork,
-    media_list_available_artwork  
-)  
-from modules.watchlist import watchlist_list, watchlist_search, watchlist_add, watchlist_remove
+# Importing a module registers its tools with MCP
+from modules import client, collection, library, media, playlist, server, sessions, user, watchlist  # noqa: F401
 
-# Client module functions
-from modules.client import (
-    client_list, 
-    client_get_details, 
-    client_get_timelines,
-    client_start_playback, 
-    client_control_playback,
-    client_navigate, 
-    client_set_streams
-)
+
+def _authenticated_user(token, claims):
+    """Identity the MCP transports use to bind a session to whoever opened it."""
+    audience = claims.get("aud")
+    client_id = (claims.get("azp") or claims.get("client_id")
+                 or (audience[0] if isinstance(audience, list) and audience else audience) or "unknown")
+    subject = claims.get("sub")
+    return AuthenticatedUser(AccessToken(
+        token=token, client_id=str(client_id), scopes=sorted(token_scopes(claims)),
+        subject=str(subject) if subject is not None else None, claims=claims))
+
 
 class OAuthMiddleware:
     """Pure ASGI middleware to validate OAuth tokens for protected endpoints.
@@ -143,7 +78,7 @@ class OAuthMiddleware:
         
         # Skip OAuth for discovery and auth flow endpoints
         route_path = get_route_path(scope)
-        if route_path.startswith("/.well-known/") or route_path in ("/authorize", "/token"):
+        if route_path.startswith("/.well-known/") or route_path in ("/authorize", "/token", "/health"):
             print(f"[OAuth] Skipping auth for {request.url.path}")
             await self.app(scope, receive, send)
             return
@@ -159,7 +94,7 @@ class OAuthMiddleware:
         print(f"[OAuth] Token present: {bool(token)}")
         
         if not token:
-            print(f"[OAuth] No token, returning 401")
+            print("[OAuth] No token, returning 401")
             response = Response(
                 status_code=401,
                 headers={"WWW-Authenticate": get_www_authenticate_header()},
@@ -170,11 +105,12 @@ class OAuthMiddleware:
         
         try:
             # Validate token
-            print(f"[OAuth] Validating token...")
+            print("[OAuth] Validating token...")
             payload = await validate_token(token)
             print("[OAuth] Token valid")
             # Store user info in request state
             scope["oauth_user"] = payload
+            scope["user"] = _authenticated_user(token, payload)
             await self.app(scope, receive, send)
         except ValueError:
             print("[OAuth] Token validation failed")
@@ -184,6 +120,40 @@ class OAuthMiddleware:
                 content="Invalid token"
             )
             await response(scope, receive, send)
+
+
+def _bearer_secret():
+    """Shared secret clients must send, or None. Raises ValueError if it is too weak."""
+    secret = os.environ.get("MCP_BEARER_SECRET", "").strip()
+    if not secret:
+        return None
+    if len(secret) < 32 or len(set(secret)) < 10 or not secret.isascii():
+        raise ValueError("MCP_BEARER_SECRET must be a random value of at least 32 characters, "
+                         "for example from: openssl rand -hex 32")
+    return secret
+
+
+class BearerSecretMiddleware:
+    """Require `Authorization: Bearer <secret>`, a simpler alternative to OAuth."""
+
+    def __init__(self, app, secret: str):
+        self.app = app
+        self.secret = secret.encode()
+
+    async def __call__(self, scope, receive, send):
+        # Discovery paths stay open so that clients get a plain 404, not a login prompt.
+        if scope["type"] == "http" and not (
+                get_route_path(scope) == "/health" or get_route_path(scope).startswith("/.well-known/")):
+            token = extract_bearer_token(Request(scope).headers.get("authorization")) or ""
+            if not hmac.compare_digest(token.encode(), self.secret):
+                await JSONResponse({"error": "unauthorized"}, status_code=401)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+async def handle_health(request: Request):
+    """Liveness only: says nothing about Plex."""
+    return JSONResponse({"ok": True})
 
 
 async def handle_protected_resource_metadata(request: Request):
@@ -227,13 +197,17 @@ async def handle_authorization_server_metadata(request: Request):
 
 def _build_oauth_extras():
     """Build the OAuth discovery/proxy routes and auth middleware shared by every
-    network transport. No-ops (returns empty lists) when OAuth isn't enabled, so
+    network transport. Without OAuth there are no routes, and the only middleware is
+    the MCP_BEARER_SECRET check when that is set, so
     callers can unconditionally extend their own routes/middleware with these.
     """
     routes = []
     middleware = []
 
     if not oauth_config.enabled:
+        secret = _bearer_secret()
+        if secret:
+            middleware.append(Middleware(BearerSecretMiddleware, secret=secret))
         return routes, middleware
 
     async def handle_authorize_redirect(request: Request):
@@ -364,6 +338,7 @@ def create_starlette_app(mcp_server: Server, debug: bool = False):
         # HTTP POST first and rely on the 405 to fall back to classic SSE.
         Route("/sse", endpoint=_SSEASGIApp(sse, mcp_server), methods=["GET"]),
         Mount("/messages/", app=sse.handle_post_message),
+        Route("/health", endpoint=handle_health),
     ]
 
     oauth_routes, middleware = _build_oauth_extras()
@@ -427,7 +402,8 @@ def main():
     parser.add_argument('--transport', choices=['stdio', 'sse', 'streamable-http'],
                         default=os.environ.get('MCP_TRANSPORT', 'sse'),
                         help='Transport method (default: MCP_TRANSPORT, otherwise sse)')
-    parser.add_argument('--host', default='0.0.0.0', help='Host to bind to (for SSE)')
+    parser.add_argument('--host', default='127.0.0.1',
+                        help='Host to bind to for HTTP transports (default: 127.0.0.1, this machine only)')
     parser.add_argument('--port', type=int, default=3001, help='Port to listen on (for SSE)')
     parser.add_argument('--debug', action='store_true', help='Enable debug mode')
     
@@ -438,15 +414,20 @@ def main():
                         help='Plex Auth Token (default: PLEX_TOKEN env var)')
     
     # OAuth configuration arguments
+    try:
+        oauth_enabled = safety.env_flag('MCP_OAUTH_ENABLED')
+        read_only = safety.env_flag('MCP_READ_ONLY')
+    except ValueError as error:
+        parser.error(str(error))
     parser.add_argument('--oauth-enabled', action='store_true',
-                        default=os.environ.get('MCP_OAUTH_ENABLED', '').lower() == 'true',
+                        default=oauth_enabled,
                         help='Enable OAuth authentication')
     parser.add_argument('--oauth-issuer', default=os.environ.get('MCP_OAUTH_ISSUER'),
                         help='OAuth issuer URL (e.g., Authentik provider URL)')
     parser.add_argument('--server-url', default=os.environ.get('MCP_SERVER_URL'),
                         help='Public server URL for OAuth callbacks')
     parser.add_argument('--oauth-audience', default=os.environ.get('MCP_OAUTH_AUDIENCE'),
-                        help='Expected token audience (your OAuth client ID); unset disables the check')
+                        help='Expected token audience (your OAuth client ID); required with OAuth')
 
     args = parser.parse_args()
     if args.transport not in ('stdio', 'sse', 'streamable-http'):
@@ -476,9 +457,30 @@ def main():
 
     # Refresh OAuth configuration to pick up any CLI overrides or late-loaded environment variables
     oauth_config.reload()
+
+    safety.remote = args.transport != 'stdio'
+    if safety.remote:
+        try:
+            secret = _bearer_secret()
+        except ValueError as error:
+            parser.error(str(error))
+        if secret and args.oauth_enabled:
+            parser.error("Use either MCP_BEARER_SECRET or OAuth, not both")
+        if args.oauth_enabled:
+            missing = [name for name, value in (('MCP_OAUTH_ISSUER', args.oauth_issuer),
+                                                ('MCP_SERVER_URL', args.server_url),
+                                                ('MCP_OAUTH_AUDIENCE', args.oauth_audience)) if not value]
+            if missing:
+                parser.error(f"OAuth is enabled but {', '.join(missing)} is not set")
+        elif not secret and args.host not in ('127.0.0.1', 'localhost', '::1'):
+            print(f"Warning: listening on {args.host} without OAuth or MCP_BEARER_SECRET. Anyone who can reach this port "
+                  "can control and delete media.", file=sys.stderr)
         
     # Initialize and run the server
     print(f"Starting Plex MCP Server with {args.transport} transport...", file=sys.stderr)
+    
+    if read_only:
+        print("Read-only mode: tools that change anything are disabled", file=sys.stderr)
     
     # Configuration status
     if not args.plex_url or not args.plex_token:

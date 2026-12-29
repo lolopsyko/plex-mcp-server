@@ -1,0 +1,34 @@
+services:
+  plex-mcp:
+    build: .
+    image: plex-mcp-server:nas
+    container_name: plex-mcp
+    restart: unless-stopped
+    init: true
+    # Le conteneur n'écrit que dans /tmp, sans privilèges.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    env_file: .env
+    environment:
+      # Lecture seule, sauf si .env contient MCP_READ_ONLY=false.
+      MCP_READ_ONLY: "${MCP_READ_ONLY:-true}"
+    ports:
+      # Exposé seulement en local : c'est le reverse proxy HTTPS de DSM qui le publie.
+      # 8788, car le connecteur MPG utilise déjà 8787.
+      - "127.0.0.1:8788:3001"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:3001/health', timeout=3)"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "3"

@@ -4,19 +4,54 @@ Provides tools to connect to clients and control media playback.
 """
 import json
 import time
-import asyncio
-from typing import List, Dict, Optional, Union, Any, Tuple
+from typing import Optional, Any, Tuple
 
-from modules import mcp, connect_to_plex
-from plexapi.exceptions import NotFound, Unauthorized
+from modules import mcp, connect_to_plex, READ_ONLY, WRITE
+from modules.lookup import find_media
 from plexapi.client import PlexClient
 
 
-def _find_client(plex, client_identifier: str) -> Tuple[Optional[Any], Optional[Any], str]:
+# Volume of each client before it was muted, so unmute can restore it.
+_volume_before_mute = {}
+
+
+def _client_session(plex, client):
+    """Return the session playing on a client, or None."""
+    machine_id = getattr(client, 'machineIdentifier', '')
+    return next((s for s in plex.sessions()
+                 if getattr(getattr(s, 'player', None), 'machineIdentifier', None) == machine_id), None)
+
+
+def _session_timeline(session, client_name):
+    offset = getattr(session, 'viewOffset', 0) or 0
+    duration = getattr(session, 'duration', 0) or 0
+    return json.dumps({
+        "status": "success",
+        "client_name": client_name,
+        "source": "session",
+        "timeline": {
+            "state": getattr(session.player, 'state', 'Unknown'),
+            "time": offset,
+            "duration": duration,
+            "progress": round(offset / duration * 100, 2) if duration else 0,
+            "title": getattr(session, 'title', 'Unknown'),
+            "type": getattr(session, 'type', 'Unknown'),
+        }
+    }, indent=2)
+
+
+def _not_controllable(requested, found_name):
+    message = (f"Client '{found_name}' is registered but cannot be reached for control." if found_name else
+               f"No client found matching '{requested}'. Use client_list to see available clients.")
+    return json.dumps({"status": "error", "message": message})
+
+
+def _find_client(plex, client_identifier: str) -> Tuple[Optional[Any], Optional[Any], Optional[str]]:
     """Find a client by name or machineIdentifier and return a controllable client.
 
-    Uses myPlexAccount.resources() to discover both idle and active players,
-    then connects directly via IP for control.
+    Controlling a client sends it the owner's Plex token. Sessions can belong to other
+    users, and report their own address, so a session is never enough to connect: only
+    players registered to the owner's account are, at the address plex.tv has for them.
 
     Args:
         plex: PlexServer instance
@@ -27,83 +62,53 @@ def _find_client(plex, client_identifier: str) -> Tuple[Optional[Any], Optional[
         - client: The controllable PlexClient if found, None otherwise
         - session: The active session if found, None otherwise  
         - client_name: The display name of the client found
-    """
-    plex_token = plex._token
-    session = None
-    
-    # Check if there's an active session for this client
-    sessions = plex.sessions()
-    session_addresses = {}
-    for s in sessions:
-        if hasattr(s, 'player') and s.player:
-            player = s.player
-            player_title = getattr(player, 'title', '')
-            player_machine_id = getattr(player, 'machineIdentifier', '')
-            player_address = getattr(player, 'address', '')
-            
-            if (client_identifier.lower() in player_title.lower() or 
-                client_identifier.lower() == player_machine_id.lower()):
-                session = s
-                # If we have an address from the session, use it directly
-                if player_address:
-                    try:
-                        client = PlexClient(
-                            baseurl=f"http://{player_address}:32500",
-                            token=plex_token,
-                            server=plex
-                        )
-                        return client, s, player_title
-                    except Exception:
-                        pass
-            # Store session addresses for later matching
-            if player_machine_id:
-                session_addresses[player_machine_id] = (player_address, s, player_title)
-    
-    # Use myPlexAccount.resources() to find idle/available players
-    try:
-        account = plex.myPlexAccount()
-        resources = account.resources()
-        
-        for resource in resources:
-            provides = getattr(resource, 'provides', '') or ''
-            # Only consider resources that provide player capability
-            if 'player' not in provides.lower():
-                continue
-            
-            resource_name = getattr(resource, 'name', '')
-            resource_id = getattr(resource, 'clientIdentifier', '')
-            
-            if (client_identifier.lower() in resource_name.lower() or 
-                client_identifier.lower() == resource_id.lower()):
-                
-                # Get local connection URI
-                if hasattr(resource, 'connections') and resource.connections:
-                    for conn in resource.connections:
-                        # Prefer local connections
-                        if getattr(conn, 'local', False):
-                            uri = getattr(conn, 'uri', '')
-                            if uri:
-                                try:
-                                    client = PlexClient(
-                                        baseurl=uri,
-                                        token=plex_token,
-                                        server=plex
-                                    )
-                                    # Check if there's a matching session
-                                    matched_session = session_addresses.get(resource_id, (None, None, None))[1]
-                                    return client, matched_session, resource_name
-                                except Exception:
-                                    pass
-                
-                # Resource found but no controllable connection
-                return None, session, resource_name
-    except Exception:
-        pass
-    
-    return None, session, None
 
-@mcp.tool()
-async def client_list(include_details: bool = True, active_only: bool = False) -> str:
+    Raises ValueError when several devices match.
+    """
+    devices = {}  # By machineIdentifier: a playing device and its registration are one
+    for s in plex.sessions():
+        player = getattr(s, 'player', None)
+        if player:
+            machine_id = getattr(player, 'machineIdentifier', None) or f"session {len(devices) + 1}"
+            devices.setdefault(machine_id, {'name': getattr(player, 'title', None) or '', 'session': s})
+    
+    try:
+        resources = plex.myPlexAccount().resources()
+    except Exception:
+        resources = []
+    for resource in resources:
+        machine_id = getattr(resource, 'clientIdentifier', None)
+        # Resources also include devices that others share with this account
+        if (machine_id and 'player' in (getattr(resource, 'provides', '') or '').lower()
+                and getattr(resource, 'owned', False) is True):
+            device = devices.setdefault(machine_id, {'name': getattr(resource, 'name', None) or '', 'session': None})
+            device['resource'] = resource
+    
+    wanted = client_identifier.strip().casefold()
+    if not wanted:
+        raise ValueError("A client name is required")
+    found = ([key for key in devices if key.casefold() == wanted]
+             or [key for key, device in devices.items() if device['name'].casefold() == wanted]
+             or [key for key, device in devices.items() if wanted in device['name'].casefold()])
+    if not found:
+        return None, None, None
+    if len(found) > 1:
+        raise ValueError(f"Several clients match '{client_identifier}', nothing was done. Use one of these "
+                         "machineIdentifiers: " + ", ".join(f"{key} ({devices[key]['name']})" for key in found))
+    
+    device = devices[found[0]]
+    for conn in getattr(device.get('resource'), 'connections', None) or []:
+        uri = getattr(conn, 'uri', '')
+        if getattr(conn, 'local', False) and uri:
+            try:
+                client = PlexClient(baseurl=uri, token=plex._token, server=plex)
+            except Exception:
+                continue
+            return client, device['session'], device['name']
+    return None, device['session'], device['name']
+
+@mcp.tool(annotations=READ_ONLY)
+def client_list(include_details: bool = True, active_only: bool = False) -> str:
     """List all available Plex clients including idle players.
     
     Uses myPlexAccount.resources() to discover all players (both active and idle),
@@ -222,8 +227,8 @@ async def client_list(include_details: bool = True, active_only: bool = False) -
             "message": f"Error listing clients: {str(e)}"
         })
 
-@mcp.tool()
-async def client_get_details(client_name: str) -> str:
+@mcp.tool(annotations=READ_ONLY)
+def client_get_details(client_name: str) -> str:
     """Get detailed information about a specific Plex client.
     
     Args:
@@ -258,10 +263,7 @@ async def client_get_details(client_name: str) -> str:
             }, indent=2)
         
         if client is None:
-            return json.dumps({
-                "status": "error",
-                "message": f"No client found matching '{client_name}'. Use client_list to see available clients."
-            })
+            return _not_controllable(client_name, client_found_name)
             
         client_details = {
             "machineIdentifier": getattr(client, 'machineIdentifier', 'Unknown'),
@@ -294,8 +296,8 @@ async def client_get_details(client_name: str) -> str:
             "message": f"Error getting client details: {str(e)}"
         })
 
-@mcp.tool()
-async def client_get_timelines(client_name: str) -> str:
+@mcp.tool(annotations=READ_ONLY)
+def client_get_timelines(client_name: str) -> str:
     """Get the current timeline information for a specific Plex client.
     
     Args:
@@ -312,52 +314,19 @@ async def client_get_timelines(client_name: str) -> str:
         
         # If we only have a session (no controllable client), use session info
         if client is None and session is not None:
-            session_data = {
-                "state": getattr(session.player, 'state', 'Unknown'),
-                "time": getattr(session, 'viewOffset', 0),
-                "duration": getattr(session, 'duration', 0),
-                "progress": round((session.viewOffset / session.duration * 100) if hasattr(session, 'viewOffset') and 
-                                   hasattr(session, 'duration') and session.duration else 0, 2),
-                "title": getattr(session, 'title', 'Unknown'),
-                "type": getattr(session, 'type', 'Unknown'),
-            }
-            return json.dumps({
-                "status": "success",
-                "client_name": client_found_name,
-                "source": "session",
-                "timeline": session_data
-            }, indent=2)
+            return _session_timeline(session, client_found_name)
         
         if client is None:
-            return json.dumps({
-                "status": "error",
-                "message": f"No client found matching '{client_name}'. Use client_list to see available clients."
-            })
+            return _not_controllable(client_name, client_found_name)
             
         # Try to get timeline from client
         try:
             timeline = client.timeline
             
             if timeline is None:
-                # Check if this client has an active session
-                sessions = plex.sessions()
-                for s in sessions:
-                    if (hasattr(s, 'player') and s.player and 
-                       getattr(s.player, 'machineIdentifier', '') == getattr(client, 'machineIdentifier', '')):
-                        session_data = {
-                            "state": getattr(s.player, 'state', 'Unknown'),
-                            "time": getattr(s, 'viewOffset', 0),
-                            "duration": getattr(s, 'duration', 0),
-                            "progress": round((s.viewOffset / s.duration * 100) if s.duration else 0, 2),
-                            "title": getattr(s, 'title', 'Unknown'),
-                            "type": getattr(s, 'type', 'Unknown'),
-                        }
-                        return json.dumps({
-                            "status": "success",
-                            "client_name": client_found_name,
-                            "source": "session",
-                            "timeline": session_data
-                        }, indent=2)
+                active = _client_session(plex, client)
+                if active is not None:
+                    return _session_timeline(active, client_found_name)
                 
                 return json.dumps({
                     "status": "info",
@@ -391,25 +360,9 @@ async def client_get_timelines(client_name: str) -> str:
                 "timeline": timeline_data
             }, indent=2)
         except Exception:
-            # Fallback to session info
-            sessions = plex.sessions()
-            for s in sessions:
-                if (hasattr(s, 'player') and s.player and 
-                    getattr(s.player, 'machineIdentifier', '') == getattr(client, 'machineIdentifier', '')):
-                    session_data = {
-                        "state": getattr(s.player, 'state', 'Unknown'),
-                        "time": getattr(s, 'viewOffset', 0),
-                        "duration": getattr(s, 'duration', 0),
-                        "progress": round((s.viewOffset / s.duration * 100) if s.duration else 0, 2),
-                        "title": getattr(s, 'title', 'Unknown'),
-                        "type": getattr(s, 'type', 'Unknown'),
-                    }
-                    return json.dumps({
-                        "status": "success",
-                        "client_name": client_found_name,
-                        "source": "session",
-                        "timeline": session_data
-                    }, indent=2)
+            active = _client_session(plex, client)
+            if active is not None:
+                return _session_timeline(active, client_found_name)
             
             return json.dumps({
                 "status": "warning",
@@ -423,10 +376,9 @@ async def client_get_timelines(client_name: str) -> str:
             "message": f"Error getting client timeline: {str(e)}"
         })
 
-@mcp.tool()
-async def client_start_playback(media_title: str = None, client_name: str = None, 
+@mcp.tool(annotations=WRITE)
+def client_start_playback(media_title: str = None, client_name: str = None, 
                         offset: int = 0, library_name: str = None, 
-                        use_external_player: bool = False,
                         rating_key: int = None) -> str:
     """Start playback of media on a specified client.
     
@@ -435,83 +387,14 @@ async def client_start_playback(media_title: str = None, client_name: str = None
         client_name: Optional name of the client to play on (will prompt if not provided)
         offset: Optional time offset in milliseconds to start from
         library_name: Optional name of the library to search in
-        use_external_player: Whether to use the client's external player
         rating_key: Optional specific rating key (ID) of the media to play
     """
     try:
         plex = connect_to_plex()
         
-        # First, find the media item
-        media = None
-        if rating_key:
-            try:
-                media = plex.fetchItem(rating_key)
-            except Exception as e:
-                return json.dumps({
-                    "status": "error",
-                    "message": f"Media not found for rating key {rating_key}: {str(e)}"
-                })
-        elif media_title:
-            results = []
-            if library_name:
-                try:
-                    library = plex.library.section(library_name)
-                    results = library.search(title=media_title)
-                except Exception:
-                    return json.dumps({
-                        "status": "error",
-                        "message": f"Library '{library_name}' not found"
-                    })
-            else:
-                results = plex.search(media_title)
-            
-            if not results:
-                return json.dumps({
-                    "status": "error",
-                    "message": f"No media found matching '{media_title}'"
-                })
-            
-            if len(results) > 1:
-                # If multiple results, provide information about them
-                media_list = []
-                for i, m in enumerate(results[:10], 1):  # Limit to first 10 to avoid overwhelming
-                    m_media_type = getattr(m, 'type', 'unknown')
-                    m_title = getattr(m, 'title', 'Unknown')
-                    m_year = getattr(m, 'year', '')
-                    
-                    media_info = {
-                        "index": i,
-                        "title": m_title,
-                        "type": m_media_type,
-                        "rating_key": getattr(m, 'ratingKey', None)
-                    }
-                    
-                    if m_year:
-                        media_info["year"] = m_year
-                    
-                    if m_media_type == 'episode':
-                        m_show = getattr(m, 'grandparentTitle', 'Unknown Show')
-                        m_season = getattr(m, 'parentIndex', '?')
-                        m_episode = getattr(m, 'index', '?')
-                        media_info["show"] = m_show
-                        media_info["season"] = m_season
-                        media_info["episode"] = m_episode
-                    
-                    media_list.append(media_info)
-                
-                return json.dumps({
-                    "status": "multiple_results",
-                    "message": f"Multiple items found matching '{media_title}'. Please specify a library or use a more specific title, or use rating_key.",
-                    "count": len(results),
-                    "results": media_list
-                }, indent=2)
-            
-            media = results[0]
-        else:
-            return json.dumps({
-                "status": "error",
-                "message": "Either media_title or rating_key must be provided."
-            })
+        media, problem = find_media(plex, rating_key, media_title, library_name)
+        if problem:
+            return problem
         
         # If no client name specified, list available clients
         if not client_name:
@@ -564,16 +447,13 @@ async def client_start_playback(media_title: str = None, client_name: str = None
                     "status": "error",
                     "message": f"Client '{client_found_name}' does not support playback control. Only session stop is available."
                 })
-            return json.dumps({
-                "status": "error",
-                "message": f"No client found matching '{client_name}'. Use client_list to see available clients."
-            })
+            return _not_controllable(client_name, client_found_name)
         
         # STOP current playback if session exists to ensure a clean transition
         if session:
             try:
                 client.stop()
-                await asyncio.sleep(1)
+                time.sleep(1)
             except Exception:
                 # Continue if stop fails (client might already be idle but session still active)
                 pass
@@ -592,19 +472,7 @@ async def client_start_playback(media_title: str = None, client_name: str = None
             formatted_title = f"{title} ({media.year})"
         
         try:
-            if use_external_player:
-                # Open in external player if supported by client
-                capabilities = getattr(client, 'protocolCapabilities', []) or []
-                if "Player" in capabilities:
-                    media.playOn(client)
-                else:
-                    return json.dumps({
-                        "status": "error",
-                        "message": f"Client '{client_found_name}' does not support external player"
-                    })
-            else:
-                # Normal playback
-                client.playMedia(media, offset=offset)
+            client.playMedia(media, offset=offset)
             
             return json.dumps({
                 "status": "success",
@@ -630,8 +498,8 @@ async def client_start_playback(media_title: str = None, client_name: str = None
             "message": f"Error setting up playback: {str(e)}"
         })
 
-@mcp.tool()
-async def client_control_playback(client_name: str, action: str, 
+@mcp.tool(annotations=WRITE)
+def client_control_playback(client_name: str, action: str, 
                          parameter: int = None, media_type: str = 'video') -> str:
     """Control playback on a specified client.
     
@@ -639,7 +507,8 @@ async def client_control_playback(client_name: str, action: str,
         client_name: Name of the client to control (use machine identifier or title from client_list)
         action: Action to perform (play, pause, stop, skipNext, skipPrevious, 
                 stepForward, stepBack, seekTo, seekForward, seekBack, mute, unmute, setVolume)
-        parameter: Parameter for actions that require it (like setVolume or seekTo)
+        parameter: Parameter for actions that require it (like setVolume or seekTo).
+                For unmute, an optional volume; by default the level before mute is restored.
         media_type: Type of media being controlled ('video', 'music', or 'photo')
     """
     try:
@@ -705,10 +574,7 @@ async def client_control_playback(client_name: str, action: str,
         
         # If no client found at all
         if client is None:
-            return json.dumps({
-                "status": "error",
-                "message": f"No client found matching '{client_name}'. Use client_list to see available clients."
-            })
+            return _not_controllable(client_name, client_found_name)
         
         # Check if the client has playback control capability
         capabilities = getattr(client, 'protocolCapabilities', []) or []
@@ -766,9 +632,22 @@ async def client_control_playback(client_name: str, action: str,
             
             # Volume controls
             elif action == 'mute':
+                try:
+                    level = client.timeline.volume
+                except Exception:
+                    level = None
                 client.setVolume(0, mtype=media_type)
+                if level:
+                    _volume_before_mute[client.machineIdentifier] = level
             elif action == 'unmute':
-                client.setVolume(100, mtype=media_type)
+                level = parameter if parameter is not None else _volume_before_mute.get(client.machineIdentifier)
+                if level is None or not 0 <= level <= 100:
+                    return json.dumps({
+                        "status": "error",
+                        "message": "The volume before mute is unknown. Pass parameter with a volume from 0 to 100."
+                    })
+                client.setVolume(level, mtype=media_type)
+                _volume_before_mute.pop(client.machineIdentifier, None)
             elif action == 'setVolume':
                 # Parameter should be 0-100
                 if parameter < 0 or parameter > 100:
@@ -817,8 +696,8 @@ async def client_control_playback(client_name: str, action: str,
             "message": f"Error setting up playback control: {str(e)}"
         })
 
-@mcp.tool()
-async def client_navigate(client_name: str, action: str) -> str:
+@mcp.tool(annotations=WRITE)
+def client_navigate(client_name: str, action: str) -> str:
     """Navigate a Plex client interface.
     
     Args:
@@ -850,10 +729,7 @@ async def client_navigate(client_name: str, action: str) -> str:
                     "status": "error",
                     "message": f"Client '{client_found_name}' does not support navigation control."
                 })
-            return json.dumps({
-                "status": "error",
-                "message": f"No client found matching '{client_name}'. Use client_list to see available clients."
-            })
+            return _not_controllable(client_name, client_found_name)
         
         # Check if the client has navigation capability
         capabilities = getattr(client, 'protocolCapabilities', []) or []
@@ -901,8 +777,8 @@ async def client_navigate(client_name: str, action: str) -> str:
             "message": f"Error setting up client navigation: {str(e)}"
         })
 
-@mcp.tool()
-async def client_set_streams(client_name: str, audio_stream_id: str = None, 
+@mcp.tool(annotations=WRITE)
+def client_set_streams(client_name: str, audio_stream_id: str = None, 
                     subtitle_stream_id: str = None, video_stream_id: str = None) -> str:
     """Set audio, subtitle, or video streams for current playback on a client.
     
@@ -931,27 +807,13 @@ async def client_set_streams(client_name: str, audio_stream_id: str = None,
                     "status": "error",
                     "message": f"Client '{client_found_name}' does not support stream selection."
                 })
-            return json.dumps({
-                "status": "error",
-                "message": f"No client found matching '{client_name}'. Use client_list to see available clients."
-            })
+            return _not_controllable(client_name, client_found_name)
         
         # Check if client is currently playing
         try:
             timeline = client.timeline
             if timeline is None or not hasattr(timeline, 'state') or timeline.state != 'playing':
-                # Check active sessions to see if this client has a session
-                sessions = plex.sessions()
-                client_session = None
-                client_machine_id = getattr(client, 'machineIdentifier', '')
-                
-                for s in sessions:
-                    if (hasattr(s, 'player') and s.player and 
-                        getattr(s.player, 'machineIdentifier', '') == client_machine_id):
-                        client_session = s
-                        break
-                
-                if not client_session:
+                if _client_session(plex, client) is None:
                     return json.dumps({
                         "status": "error",
                         "message": f"Client '{client_found_name}' is not currently playing any media."

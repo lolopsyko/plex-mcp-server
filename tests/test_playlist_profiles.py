@@ -52,7 +52,7 @@ class PlaylistProfileTests(unittest.IsolatedAsyncioTestCase):
             target.delete.assert_called_once_with()
             # An ID outside this user's playlist list must never become a media delete.
             result = await self.call("playlist_delete", {"username": "Target", "playlist_id": 99})
-            self.assertIn("error", result)
+            self.assertEqual(result["status"], "error")
             self.assertEqual(target.delete.call_count, 1)
             selected.fetchItem.assert_not_called()
             connect.return_value.playlists.assert_not_called()

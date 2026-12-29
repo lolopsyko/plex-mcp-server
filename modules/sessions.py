@@ -1,15 +1,11 @@
 import json
-from typing import Optional
-from modules import mcp, connect_to_plex
+from modules import mcp, connect_to_plex, READ_ONLY
+from modules.lookup import find_media
 
 # Functions for sessions and playback
-@mcp.tool()
-async def sessions_get_active(unused: str = None) -> str:
-    """Get information about current playback sessions, including IP addresses.
-    
-    Args:
-        unused: Unused parameter to satisfy the function signature
-    """
+@mcp.tool(annotations=READ_ONLY)
+def sessions_get_active() -> str:
+    """Get information about current playback sessions, including IP addresses."""
     try:
         plex = connect_to_plex()
         
@@ -29,20 +25,19 @@ async def sessions_get_active(unused: str = None) -> str:
         direct_play_count = 0
         total_bitrate = 0
         
-        for session in enumerate(sessions, 1):
-            i, session = session
+        for i, session in enumerate(sessions, 1):
             # Basic media information
             item_type = getattr(session, 'type', 'unknown')
             title = getattr(session, 'title', 'Unknown')
             
             # Session information
             player = getattr(session, 'player', None)
-            user = getattr(session, 'usernames', ['Unknown User'])[0]
+            user = (getattr(session, 'usernames', None) or ['Unknown User'])[0]
             
             session_info = {
                 "session_id": i,
-                "state": player.state,
-                "player_name": player.title,
+                "state": getattr(player, 'state', None),
+                "player_name": getattr(player, 'title', None),
                 "user": user,
                 "content_type": item_type, 
                 "player": {},
@@ -92,9 +87,12 @@ async def sessions_get_active(unused: str = None) -> str:
                 session_info["player"] = player_info
             
             # Add playback information
-            if hasattr(session, 'viewOffset') and hasattr(session, 'duration'):
-                progress = (session.viewOffset / session.duration) * 100
-                seconds_remaining = (session.duration - session.viewOffset) / 1000
+            # Live TV has no duration
+            duration = getattr(session, 'duration', None)
+            if duration:
+                offset = getattr(session, 'viewOffset', None) or 0
+                progress = (offset / duration) * 100
+                seconds_remaining = (duration - offset) / 1000
                 minutes_remaining = seconds_remaining / 60
                 
                 session_info["progress"] = {
@@ -163,8 +161,8 @@ async def sessions_get_active(unused: str = None) -> str:
             "message": f"Error getting active sessions: {str(e)}"
         })
 
-@mcp.tool()
-async def sessions_get_media_playback_history(media_title: str = None, library_name: str = None, media_id: int = None) -> str:
+@mcp.tool(annotations=READ_ONLY)
+def sessions_get_media_playback_history(media_title: str = None, library_name: str = None, media_id: int = None) -> str:
     """Get playback history for a specific media item.
     
     Args:
@@ -175,78 +173,9 @@ async def sessions_get_media_playback_history(media_title: str = None, library_n
     try:
         plex = connect_to_plex()
         
-        # Check if we have at least one identifier
-        if not media_title and not media_id:
-            return json.dumps({
-                "status": "error",
-                "message": "Either media_title or media_id must be provided."
-            })
-        
-        media = None
-        results = []
-        
-        # If media_id is provided, try to fetch the item directly
-        if media_id:
-            try:
-                # fetchItem takes a rating key and returns the media object
-                media = plex.fetchItem(media_id)
-            except Exception as e:
-                return json.dumps({
-                    "status": "error",
-                    "message": f"Media with ID '{media_id}' not found: {str(e)}"
-                })
-        # Otherwise search by title
-        elif media_title:
-            if library_name:
-                try:
-                    library = plex.library.section(library_name)
-                    results = library.search(title=media_title)
-                except Exception:
-                    return json.dumps({
-                        "status": "error",
-                        "message": f"Library '{library_name}' not found."
-                    })
-            else:
-                results = plex.search(media_title)
-            
-            if not results:
-                return json.dumps({
-                    "status": "error",
-                    "message": f"No media found matching '{media_title}'."
-                })
-            
-            # If we have multiple results, provide details about each match
-            if len(results) > 1:
-                matches = []
-                for item in results:
-                    item_info = {
-                        "media_id": item.ratingKey,
-                        "type": getattr(item, 'type', 'unknown'),
-                        "title": item.title
-                    }
-                    
-                    # Add type-specific info
-                    if item.type == 'episode':
-                        item_info["show_title"] = getattr(item, 'grandparentTitle', 'Unknown Show')
-                        item_info["season"] = getattr(item, 'parentTitle', 'Unknown Season')
-                        item_info["season_number"] = getattr(item, 'parentIndex', '?')
-                        item_info["episode_number"] = getattr(item, 'index', '?')
-                        item_info["formatted_title"] = f"{item_info['show_title']} - S{item_info['season_number']}E{item_info['episode_number']} - {item.title}"
-                    elif item.type == 'movie':
-                        year = getattr(item, 'year', '')
-                        if year:
-                            item_info["year"] = year
-                        item_info["formatted_title"] = f"{item.title} ({year})" if year else item.title
-                    
-                    matches.append(item_info)
-                
-                return json.dumps({
-                    "status": "multiple_matches",
-                    "message": f"Multiple items found with title '{media_title}'. Please specify a library, use a more specific title, or use one of the media_id values below.",
-                    "matches": matches
-                }, indent=2)
-            
-            media = results[0]
+        media, problem = find_media(plex, media_id, media_title, library_name)
+        if problem:
+            return problem
         
         media_type = getattr(media, 'type', 'unknown')
         
@@ -294,11 +223,13 @@ async def sessions_get_media_playback_history(media_title: str = None, library_n
                 account = plex.myPlexAccount()
                 users = {u.id: u.title for u in account.users()}
                 users[account.id] = account.title
+                # The server records its owner as account 1, not by plex.tv ID
+                users[1] = account.title
             except Exception:
                 users = {}
             
             try:
-                devices = {d.clientIdentifier: d.name for d in plex.systemDevices()}
+                devices = {d.id: d.name for d in plex.systemDevices()}
             except Exception:
                 devices = {}
             
