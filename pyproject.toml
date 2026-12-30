@@ -39,11 +39,6 @@ dependencies = [
     "cryptography==51.0.1"
 ]
 
-[project.urls]
-Homepage = "https://github.com/vladimir-tutin/plex-mcp-server"
-Repository = "https://github.com/vladimir-tutin/plex-mcp-server"
-Issues = "https://github.com/vladimir-tutin/plex-mcp-server/issues"
-
 [project.scripts]
 plex-mcp-server = "plex_mcp_server:main"
 

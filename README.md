@@ -2,41 +2,51 @@
 
 An MCP server for managing Plex libraries, media, and playback from Claude, ChatGPT, and other MCP clients.
 
+This is a fork of the original project by Vladimir Tutin.
+It adds a read-only mode, a shared-secret login, safer delete and edit tools, and
+[Synology NAS packaging](#synology-nas). It is not published on PyPI or as a Docker image:
+install it from this repository.
+
 ## Features
 
 - **JSON responses**: Structured results for Plex operations.
 - **Multiple Transports**: Supports `stdio`, SSE (Server-Sent Events), and Streamable HTTP.
 - **Comprehensive Control**: Manage libraries, media, collections, playlists, clients, and users.
-- **Remote Ready**: Built-in OAuth 2.1 support for integration with remote AI platforms like Claude.ai.
+- **Remote Ready**: OAuth 2.1 or a shared secret for remote AI platforms like Claude.ai.
+- **Read-only mode**: Hide and refuse every tool that changes, deletes, plays or saves anything.
 - **Admin Tools**: Access logs, monitor bandwidth, and run Butler tasks.
 
 ## Installation
+
+Python installations need Python 3.10 or later. The `plex-mcp-server` package on PyPI is the
+original project, without this fork's `MCP_READ_ONLY` and `MCP_BEARER_SECRET`: it would
+ignore them silently. Use the commands below instead.
 
 ### Option 1: Using uv (Recommended)
 
 Run directly without installation:
 ```bash
-uvx plex-mcp-server --transport stdio --plex-url http://your-server:32400 --plex-token your-token
+uvx --from git+https://github.com/lolopsyko/plex-mcp-server plex-mcp-server --transport stdio --plex-url http://your-server:32400 --plex-token your-token
 ```
 
 ### Option 2: Install via pip
 
 ```bash
-pip install plex-mcp-server
+pip install git+https://github.com/lolopsyko/plex-mcp-server
 ```
 
 ### Option 3: Development / Source
 
 ```bash
-git clone https://github.com/vladimir-tutin/plex-mcp-server.git
+git clone https://github.com/lolopsyko/plex-mcp-server.git
 cd plex-mcp-server
 pip install -e .
 ```
 
 ### Option 4: Docker
 
-Build the image from this repository. The image published by the original project,
-`ghcr.io/vladimir-tutin/plex-mcp-server`, may not include `MCP_BEARER_SECRET` and
+Build the image from this repository. The image published by the original
+project may not include `MCP_BEARER_SECRET` and
 `MCP_READ_ONLY`: it would ignore them silently and leave the server open.
 The container runs as a non-root user and serves Streamable HTTP at `/mcp`
 and legacy SSE at `/sse`. No media folders need to be mounted: it uses Plex's API.
@@ -64,7 +74,8 @@ MCP_OAUTH_ENABLED=false
 ```
 
 Replace `192.168.1.10` with the Plex address and `192.168.1.20` with the Docker
-host's address. Without OAuth, anyone who can reach this port can use the tools.
+host's address. Without OAuth or `MCP_BEARER_SECRET`, anyone who can reach this port can
+use the tools.
 The supplied example file defaults to loopback (`127.0.0.1`) instead, for access
 from the Docker host only. Keep `.env` private.
 
@@ -92,10 +103,21 @@ Use your Docker host's address and published port in `MCP_SERVER_URL`.
 `MCP_BIND_ADDRESS` and `MCP_PUBLISHED_PORT` only configure this repository's
 Compose file; for other deployments, set the port mapping directly.
 
+#### Synology NAS
+
+The [`nas/`](nas/) folder has a Compose file, a deployment script and a step-by-step guide
+in French ([`nas/LISEZMOI.md`](nas/LISEZMOI.md)) for DSM 7.2 with Container Manager. It uses
+a shared secret and is read-only by default. Run `nas/maj-paquet-nas.sh` first: it builds the
+`plex-mcp-nas` folder to deploy, next to this checkout.
+
 #### Public HTTPS access
 
 Setting `MCP_SERVER_URL` does **not** create DNS records, configure HTTPS, or
 publish the container. Complete these steps before connecting a hosted client:
+
+These steps use OAuth. If your client can send a fixed `Authorization` header, you can set
+`MCP_BEARER_SECRET` instead: skip step 1, and in step 2 set only `MCP_SERVER_URL` and
+the secret. See [Shared secret](#shared-secret).
 
 1. Create an OAuth provider using [Remote Access & OAuth](#remote-access--oauth).
 2. Set these values in Compose's `.env` or your container's environment:
@@ -128,8 +150,8 @@ publish the container. Complete these steps before connecting a hosted client:
    for Compose). Configure clients with `https://plexmcp.example.com/mcp` (Streamable HTTP)
    or `https://plexmcp.example.com/sse` (legacy SSE).
 
-With OAuth enabled, an unauthenticated request to `/mcp` or `/sse` should return
-**401**, while `/.well-known/oauth-protected-resource` should return JSON. A proxy
+With OAuth or a shared secret, an unauthenticated request to `/mcp` or `/sse` should return
+**401**. With OAuth, `/.well-known/oauth-protected-resource` should also return JSON. A proxy
 login page or a 502 indicates the request is not reaching the expected MCP handler.
 Finish by signing in from your client and asking it to list your Plex libraries.
 
@@ -191,6 +213,8 @@ Example for Claude Desktop (`%APPDATA%/Claude/claude_desktop_config.json`):
     "plex": {
       "command": "uvx",
       "args": [
+        "--from",
+        "git+https://github.com/lolopsyko/plex-mcp-server",
         "plex-mcp-server",
         "--transport",
         "stdio",
@@ -235,8 +259,9 @@ Go to https://claude.ai/settings/connectors and add a new connector with the fol
 - Name: Plex MCP
 - URL: `https://plexmcp.example.com/sse` for SSE, or `https://plexmcp.example.com/mcp` when running with `--transport streamable-http`.
 - If OAuth is enabled, enter your provider's Client ID and Client Secret in the advanced settings and complete sign-in.
+- If you use `MCP_BEARER_SECRET`, choose the **API key** method, paste the secret, and send it as **Authorization: Bearer**.
 
-Register Claude's callback in your OAuth provider: `https://claude.ai/api/mcp/auth_callback`.
+With OAuth, register Claude's callback in your OAuth provider: `https://claude.ai/api/mcp/auth_callback`.
 See [Remote Access & OAuth](#remote-access--oauth) for provider and reverse-proxy configuration.
 
 <img width="516" height="515" alt="image" src="https://github.com/user-attachments/assets/7949a127-51a7-4c60-a121-511ee4a1f00d" />
@@ -248,7 +273,7 @@ In ChatGPT's plugin settings, choose **Add custom MCP server**:
 
 - Name: Plex MCP
 - Server URL: `https://plexmcp.example.com/mcp`
-- Authentication: **OAuth** if enabled on the server; otherwise **None**.
+- Authentication: **OAuth** if enabled on the server. Choose **None** only if the server has no authentication, which is unsafe on a public URL.
 - For a confidential OAuth client, open **Advanced OAuth settings** and supply your provider's Client ID and Client Secret. These are separate from your Plex token.
 
 ![ChatGPT custom MCP server form with Advanced OAuth settings expanded](docs/images/chatgpt-oauth-settings.png)
@@ -285,16 +310,27 @@ Direct execution defaults to `sse` when neither the variable nor flag is supplie
 For Docker stdio, the MCP client must launch the container with `docker run --rm -i`;
 no port mapping is needed.
 
+### Shared secret
+
 Without OAuth, set `MCP_BEARER_SECRET` (at least 32 random characters, for example from
 `openssl rand -hex 32`) to require `Authorization: Bearer <secret>` on every HTTP request.
-Whoever has it gets full access. `GET /health` always answers without it.
+Whoever has it can use every enabled tool. `GET /health` always answers without it.
+It cannot be combined with OAuth. With Claude Code:
+
+```bash
+claude mcp add --transport http plex https://plexmcp.example.com/mcp --header "Authorization: Bearer <secret>"
+```
+
+### Read-only mode
 
 Set `MCP_READ_ONLY=true` to disable every tool that changes, deletes, plays or saves
 anything. Disabled tools are hidden from clients and refused if called.
-It works with every transport.
+It works with every transport, and is off by default except in the NAS package.
+
+### Network and file access
 
 Outside Docker, HTTP transports listen on `127.0.0.1` only. To accept connections from
-other machines, add `--host 0.0.0.0` and enable OAuth.
+other machines, add `--host 0.0.0.0` and enable OAuth or set `MCP_BEARER_SECRET`.
 
 Artwork tools are restricted, because their paths and URLs come from the client:
 - Over HTTP, local files are off unless `MCP_FILES_DIR` names the one directory they may
@@ -303,8 +339,8 @@ Artwork tools are restricted, because their paths and URLs come from the client:
   `MCP_ALLOW_PRIVATE_IMAGE_URLS=true` to allow addresses on your own network.
 
 OAuth is optional on both HTTP transports. Enable it with `--oauth-enabled` or
-`MCP_OAUTH_ENABLED=true`, using the issuer settings below. Without OAuth, anyone
-who can reach the endpoints can call the tools; use an appropriate network boundary.
+`MCP_OAUTH_ENABLED=true`, using the issuer settings below. Without OAuth or a shared
+secret, anyone who can reach the endpoints can call the tools; use an appropriate network boundary.
 
 Both SSE and Streamable HTTP validate Host and Origin headers to block DNS-rebinding
 attacks (a malicious web page driving your server through your browser). `--server-url`
@@ -632,7 +668,7 @@ Control playback and navigation on Plex clients.
 
 ## Response Formats
 
-All tools return information in JSON format for consistent parsing.
+Tools return JSON. The fields vary by tool; these are typical examples.
 
 ### Success Example
 ```json
@@ -678,7 +714,8 @@ Install the project with `pip install -e .`, then run the tests:
 python -m unittest discover -s tests
 ```
 
-They need no Plex server. CI runs them on every push, and before publishing a release.
+They need no Plex server. CI runs them on pull requests and on pushes to branches other
+than `main`.
 
 `requirements.txt` locks every package, including indirect ones, with its hash. After
 changing a dependency in `pyproject.toml`, regenerate it with the command in its header.
@@ -690,3 +727,7 @@ changing a dependency in `pyproject.toml`, regenerate it with the command in its
 - **Redirect URI mismatch** (provider error page after login): the client's callback isn't in the provider's redirect list — see the table in step 1. Use the exact callback requested by the client. For Codex, replace `<callback-id>` in the example with the actual callback ID; only the loopback port should vary.
 - **Client hangs after login / "Couldn't connect"**: check the server log for `Token valid` vs `Token validation failed`. A failure right after a successful `/token` usually means `MCP_OAUTH_AUDIENCE` doesn't match the token's `aud`; set it to the Client ID.
 - **First request slow**: token validation caches discovery metadata until restart and caches JWKS for `MCP_OAUTH_JWKS_CACHE_TTL` seconds (default 3600). Rotated signing keys are picked up automatically, at most once every 30 seconds.
+
+## License
+
+[MIT](LICENSE). Original project by Vladimir Tutin; changes in this fork by lolopsyko.

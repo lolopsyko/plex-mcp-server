@@ -315,7 +315,7 @@ def get_protected_resource_metadata() -> Dict[str, Any]:
         "authorization_servers": [oauth_config.server_url],  # Point to MCP server, not Authentik
         "bearer_methods_supported": ["header"],
         "resource_signing_alg_values_supported": SIGNING_ALGORITHMS,
-        "resource_documentation": "https://github.com/vladimir-tutin/plex-mcp-server"
+        "resource_documentation": "https://github.com/lolopsyko/plex-mcp-server"
     }
 
 
