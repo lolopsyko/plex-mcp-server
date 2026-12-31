@@ -5,11 +5,14 @@ ENV PYTHONUNBUFFERED=1 \
     MCP_TRANSPORT=streamable-http
 
 WORKDIR /app
-COPY pyproject.toml requirements.txt README.md LICENSE plex_mcp_server.py watcher.py ./
-COPY modules/ ./modules/
+# Dependencies in their own layer: a code change does not reinstall them
+COPY requirements.txt ./
 RUN pip install --no-cache-dir --require-hashes -r requirements.txt \
-    && pip install --no-cache-dir --no-deps . \
     && useradd --create-home --uid 10001 plexmcp
+
+COPY pyproject.toml README.md LICENSE plex_mcp_server.py watcher.py ./
+COPY modules/ ./modules/
+RUN pip install --no-cache-dir --no-deps .
 
 USER plexmcp
 EXPOSE 3001

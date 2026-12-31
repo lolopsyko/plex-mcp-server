@@ -41,11 +41,16 @@ class LibraryTests(Base):
             if parts.path == "/library/sections":
                 return {"MediaContainer": {"Directory": sections}}
             query = {k: v[0] for k, v in parse_qs(parts.query).items()}
+            requests.append((parts.path, query))
             rows = pages(parts.path, query)
-            return {"MediaContainer": {"size": len(rows), "totalSize": len(rows), "Metadata": rows}}
+            start = int(headers.get("X-Plex-Container-Start", 0))
+            page = rows[start:start + int(headers.get("X-Plex-Container-Size", len(rows)))]
+            return {"MediaContainer": {"size": len(page), "totalSize": len(rows), "Metadata": page}}
+        requests = []
         p = patch.object(library, "async_get_json", get)
         p.start()
         self.addCleanup(p.stop)
+        return requests
 
     async def test_movie_stats(self):
         films = [{"Genre": [{"tag": "Drama"}], "Director": [{"tag": "A"}], "studio": "S", "year": 1994},
@@ -69,14 +74,38 @@ class LibraryTests(Base):
 
     async def test_music_stats_and_contents(self):
         track = {"parentTitle": "LP", "viewCount": 2, "skipCount": 1, "parentYear": 1970,
-                 "Genre": [{"tag": "Rock"}], "Media": [{"audioCodec": "flac"}]}
-        self.serve([{"title": "Music", "key": "3", "type": "artist"}],
-                   lambda path, query: [track, track] if "artist.id" in query else [{"ratingKey": "7", "title": "Band"}])
+                 "Genre": [{"tag": "Rock"}], "Media": [{"audioCodec": "flac"}], "grandparentRatingKey": "7"}
+        requests = self.serve(
+            [{"title": "Music", "key": "3", "type": "artist"}],
+            lambda path, query: [track, track] if query.get("type") == "10" else [{"ratingKey": "7", "title": "Band"},
+                                                                                  {"ratingKey": "8", "title": "Silent"}])
         stats = (await self.call("library_get_stats", library_name="Music"))["musicStats"]
+        self.assertEqual(len(requests), 2)  # Not one per artist
+        self.assertEqual((stats["count"], stats["topArtists"]), (2, {"Band": 4}))
         self.assertEqual((stats["totalTracks"], stats["totalAlbums"], stats["totalPlays"]), (2, 1, 4))
         self.assertEqual((stats["topAlbums"], stats["audioFormats"]), ({"Band - LP": 4}, {"flac": 2}))
         item = (await self.call("library_get_contents", library_name="Music"))["items"][0]
         self.assertEqual((item["albumCount"], item["trackCount"], item["viewCount"], item["skipCount"]), (1, 2, 4, 2))
+
+    async def test_stats_read_every_page_and_only_count_the_rest(self):
+        requests = self.serve([{"title": "Films", "key": "1", "type": "movie"}],
+                              lambda path, query: [{"year": 1990}] * (2 if "unwatched" in query else 5))
+        with patch.object(library, "PAGE_SIZE", 2):
+            result = await self.call("library_get_stats", library_name="Films")
+        self.assertEqual((result["totalItems"], result["movieStats"]["byDecade"], result["movieStats"]["unwatched"]),
+                         (5, {"1990": 5}, 2))
+        self.assertEqual(len(requests), 4)  # Three pages and one count
+
+    async def test_shows_use_the_counts_of_the_listing(self):
+        full = {"ratingKey": "1", "title": "A", "childCount": 1, "leafCount": 4, "viewedLeafCount": 4}
+        partial = {"ratingKey": "2", "title": "B"}
+        requests = self.serve([{"title": "TV", "key": "2", "type": "show"}],
+                              lambda path, query: [{**partial, "childCount": 2, "leafCount": 6, "viewedLeafCount": 1}]
+                              if "metadata" in path else [full, partial])
+        items = (await self.call("library_get_contents", library_name="TV"))["items"]
+        self.assertEqual([(i["media_id"], i["episodeCount"], i["watchStatus"]) for i in items],
+                         [("1", 4, "watched"), ("2", 6, "partial")])
+        self.assertEqual([path for path, _ in requests if "metadata" in path], ["/library/metadata/2"])
 
     async def test_recently_added_is_sorted_even_without_dates(self):
         def row(kind, title, day):
@@ -118,8 +147,8 @@ class MediaTests(Base):
         self.plex.fetchItem.return_value = Item(type=kind, **{**values, **attributes})
 
     async def test_details_by_type(self):
-        episode = Item(title="E", ratingKey=9, index=1, duration=60_000)
-        season = Item(title="S1", ratingKey=8, index=1, episodes=lambda: [episode])
+        episode = Item(title="E", ratingKey=9, parentRatingKey=8, index=1, duration=60_000)
+        season = Item(title="S1", ratingKey=8, index=1)
         self.item("show", seasons=lambda: [season], episodes=lambda: [episode], genres=[Item(tag="War")])
         show = await self.call("media_get_details", media_id=1)
         self.assertEqual((show["watch_status"], show["seasons"][0]["episodes"][0]["duration"], show["genres"]),

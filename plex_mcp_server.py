@@ -2,6 +2,7 @@ import argparse
 import sys
 import hmac
 import os
+import aiohttp
 import uvicorn # type: ignore
 from starlette.applications import Starlette # type: ignore
 from starlette.routing import Mount, Route # type: ignore
@@ -164,37 +165,61 @@ async def handle_protected_resource_metadata(request: Request):
     return JSONResponse(metadata)
 
 
+async def _provider_metadata(session: aiohttp.ClientSession):
+    """Fetch the identity provider's OIDC discovery document."""
+    url = f"{oauth_config.issuer.rstrip('/')}/.well-known/openid-configuration"
+    async with session.get(url, timeout=aiohttp.ClientTimeout(total=10)) as response:
+        if response.status != 200:
+            raise ValueError(f"discovery returned HTTP {response.status}")
+        return await response.json()
+
+
 async def handle_authorization_server_metadata(request: Request):
-    """Fetch and return OAuth authorization server metadata, using local proxies."""
-    import aiohttp
-    
-    # Get server base URL
+    """OAuth authorization server metadata, pointing to our own proxy endpoints."""
     server_url = oauth_config.server_url.rstrip('/')
-    
-    # Fetch Authentik's OIDC discovery metadata for other values
-    discovery_url = f"{oauth_config.issuer.rstrip('/')}/.well-known/openid-configuration"
-    
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.get(discovery_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                if resp.status == 200:
-                    authentik_metadata = await resp.json()
-                    
-                    # Return metadata pointing to OUR proxy endpoints, not Authentik's directly
-                    return JSONResponse({
-                        "issuer": server_url,
-                        "authorization_endpoint": f"{server_url}/authorize",
-                        "token_endpoint": f"{server_url}/token",
-                        "jwks_uri": authentik_metadata.get("jwks_uri"),
-                        "response_types_supported": ["code"],
-                        "grant_types_supported": ["authorization_code", "refresh_token"],
-                        "code_challenge_methods_supported": ["S256"],
-                        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
-                    })
-                else:
-                    return JSONResponse({"error": f"Failed to fetch Authentik metadata: {resp.status}"}, status_code=502)
+            metadata = await _provider_metadata(session)
     except Exception as e:
         return JSONResponse({"error": f"Failed to connect to Authentik: {str(e)}"}, status_code=502)
+    return JSONResponse({
+        "issuer": server_url,
+        "authorization_endpoint": f"{server_url}/authorize",
+        "token_endpoint": f"{server_url}/token",
+        "jwks_uri": metadata.get("jwks_uri"),
+        "response_types_supported": ["code"],
+        "grant_types_supported": ["authorization_code", "refresh_token"],
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
+    })
+
+
+async def handle_authorize_redirect(request: Request):
+    """Redirect /authorize to Authentik's authorization endpoint, with its parameters."""
+    try:
+        async with aiohttp.ClientSession() as session:
+            endpoint = (await _provider_metadata(session))["authorization_endpoint"]
+    except Exception as e:
+        return JSONResponse({"error": f"Failed to redirect to Authentik: {str(e)}"}, status_code=502)
+    query = request.url.query
+    return RedirectResponse(url=f"{endpoint}?{query}" if query else endpoint, status_code=302)
+
+
+async def handle_token_proxy(request: Request):
+    """Proxy /token requests to Authentik's token endpoint."""
+    try:
+        async with aiohttp.ClientSession() as session:
+            endpoint = (await _provider_metadata(session))["token_endpoint"]
+            headers = {k: v for k, v in request.headers.items()
+                       if k.lower() in ('content-type', 'authorization')}
+            async with session.post(endpoint, data=await request.body(), headers=headers) as response:
+                print(f"[Token] Response status: {response.status}")
+                return Response(
+                    content=await response.text(),
+                    status_code=response.status,
+                    headers={"Content-Type": response.headers.get("Content-Type", "application/json")})
+    except Exception as e:
+        return JSONResponse({"error": f"Failed to proxy token request: {str(e)}"}, status_code=502)
 
 
 def _build_oauth_extras():
@@ -211,56 +236,6 @@ def _build_oauth_extras():
         if secret:
             middleware.append(Middleware(BearerSecretMiddleware, secret=secret))
         return routes, middleware
-
-    async def handle_authorize_redirect(request: Request):
-        """Redirect /authorize to Authentik's authorization endpoint."""
-        import aiohttp
-        # Get Authentik's authorize endpoint
-        discovery_url = f"{oauth_config.issuer.rstrip('/')}/.well-known/openid-configuration"
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(discovery_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                    if resp.status == 200:
-                        metadata = await resp.json()
-                        auth_endpoint = metadata.get("authorization_endpoint")
-                        # Forward all query params to Authentik
-                        query_string = request.url.query
-                        redirect_url = f"{auth_endpoint}?{query_string}" if query_string else auth_endpoint
-                        return RedirectResponse(url=redirect_url, status_code=302)
-        except Exception as e:
-            return JSONResponse({"error": f"Failed to redirect to Authentik: {str(e)}"}, status_code=502)
-        return JSONResponse({"error": "Could not determine authorization endpoint"}, status_code=502)
-
-    async def handle_token_proxy(request: Request):
-        """Proxy /token requests to Authentik's token endpoint."""
-        import aiohttp
-
-        # Get Authentik's token endpoint
-        discovery_url = f"{oauth_config.issuer.rstrip('/')}/.well-known/openid-configuration"
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(discovery_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
-                    if resp.status == 200:
-                        metadata = await resp.json()
-                        token_endpoint = metadata.get("token_endpoint")
-                        # Forward the token request to Authentik
-                        body = await request.body()
-                        headers = {k: v for k, v in request.headers.items()
-                                  if k.lower() in ['content-type', 'authorization']}
-                        async with session.post(token_endpoint, data=body, headers=headers) as token_resp:
-                            content = await token_resp.text()
-                            print(f"[Token] Response status: {token_resp.status}")
-                            response_headers = {
-                                "Content-Type": token_resp.headers.get("Content-Type", "application/json"),
-                            }
-                            return Response(
-                                content=content,
-                                status_code=token_resp.status,
-                                headers=response_headers
-                            )
-        except Exception as e:
-            return JSONResponse({"error": f"Failed to proxy token request: {str(e)}"}, status_code=502)
-        return JSONResponse({"error": "Could not determine token endpoint"}, status_code=502)
 
     routes.extend([
         Route("/.well-known/oauth-protected-resource",

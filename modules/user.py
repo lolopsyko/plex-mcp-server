@@ -22,6 +22,12 @@ def _named(user, name):
                for value in (getattr(user, 'username', None), getattr(user, 'title', None)) if value)
 
 
+def _format_duration(seconds):
+    hours, remainder = divmod(int(seconds), 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours}h {minutes}m {seconds}s"
+
+
 @mcp.tool(annotations=READ_ONLY)
 def user_search_users(search_term: str = None) -> str:
     """Search for users with names, usernames, or emails containing the search term, or list all users if no search term is provided.
@@ -81,10 +87,6 @@ def user_search_users(search_term: str = None) -> str:
             
             return json.dumps(result)
         else:
-            # List all users
-            if not all_users:
-                return json.dumps({"message": "No shared users found. Only your account has access to this Plex server."})
-            
             # Format the output for all users
             result = {
                 "totalUsers": len(all_users),
@@ -229,7 +231,7 @@ def user_get_info(username: str = None) -> str:
             {"name": plex.friendlyName, "libraries": libraries}]
         
         # Get user's devices if available
-        if hasattr(target_user, 'devices') and callable(getattr(target_user, 'devices')):
+        if callable(getattr(target_user, 'devices', None)):
             try:
                 devices = target_user.devices()
                 if devices:
@@ -246,7 +248,7 @@ def user_get_info(username: str = None) -> str:
                         if hasattr(device, 'lastSeenAt'):
                             device_data["lastSeenAt"] = str(device.lastSeenAt)
                         result["devices"].append(device_data)
-            except:
+            except Exception:
                 result["devices"] = None
         
         return json.dumps(result)
@@ -450,12 +452,7 @@ def user_get_watch_history(username: str = None, limit: int = 10, content_type: 
             attempt += 1
             
             # Get history based on account ID
-            if target_account_id is None:
-                # Should not happen, but fallback to unfiltered
-                history_items = plex.history(maxresults=current_search_limit)
-            else:
-                # Specific user, filter by account ID
-                history_items = plex.history(maxresults=current_search_limit, accountID=target_account_id)
+            history_items = plex.history(maxresults=current_search_limit, accountID=target_account_id)
             
             # Filter by content type and deduplicate
             for item in history_items:
@@ -481,7 +478,7 @@ def user_get_watch_history(username: str = None, limit: int = 10, content_type: 
                     break
             
             # If we still need more items, double the search limit for next attempt
-            if len(filtered_items) < limit and history_items:
+            if len(filtered_items) < limit and len(history_items) >= current_search_limit:
                 current_search_limit *= 2
             else:
                 # Either we have enough items or there are no more to fetch
@@ -693,24 +690,11 @@ def user_get_statistics(time_period: str = "last_24_hours", username: str = None
                 user_stats[account_id]['devices'][device_name]['duration'] += duration
                 user_stats[account_id]['devices'][device_name]['count'] += count
         
-        # Format duration for better readability in each stat entry
-        for account_id, stats in user_stats.items():
-            # Format total duration
-            hours, remainder = divmod(stats['total_duration'], 3600)
-            minutes, seconds = divmod(remainder, 60)
-            stats['formatted_duration'] = f"{int(hours)}h {int(minutes)}m {int(seconds)}s"
-            
-            # Format media type durations
-            for media_type, media_stats in stats['media_types'].items():
-                hours, remainder = divmod(media_stats['duration'], 3600)
-                minutes, seconds = divmod(remainder, 60)
-                media_stats['formatted_duration'] = f"{int(hours)}h {int(minutes)}m {int(seconds)}s"
-            
-            # Format device durations
-            for device_name, device_stats in stats['devices'].items():
-                hours, remainder = divmod(device_stats['duration'], 3600)
-                minutes, seconds = divmod(remainder, 60)
-                device_stats['formatted_duration'] = f"{int(hours)}h {int(minutes)}m {int(seconds)}s"
+        # Format durations for better readability
+        for stats in user_stats.values():
+            stats['formatted_duration'] = _format_duration(stats['total_duration'])
+            for part in (*stats['media_types'].values(), *stats['devices'].values()):
+                part['formatted_duration'] = _format_duration(part['duration'])
         
         # Sort users by total duration (descending)
         sorted_users = sorted(

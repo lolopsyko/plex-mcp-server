@@ -19,26 +19,21 @@ def playlist_list(library_name: str = None, content_type: str = None, username: 
     """
     try:
         plex = server_for_user(connect_to_plex(), username=username)
-        playlists = []
         
-        # Filter by content type if specified
+        filters = {}
         if content_type:
             valid_types = ["audio", "video", "photo"]
             if content_type.lower() not in valid_types:
                 return json.dumps({"status": "error", "message": f"Invalid content type. Valid types are: {', '.join(valid_types)}"}, indent=4)
-            playlists = plex.playlists(playlistType=content_type.lower())
-        else:
-            playlists = plex.playlists()
+            filters["playlistType"] = content_type.lower()
         
-        # Filter by library if specified
         if library_name:
             library, problem = find_section(plex, library_name)
             if problem:
                 return problem
-            if content_type:
-                playlists = library.playlists(playlistType=content_type.lower())
-            else:
-                playlists = library.playlists()
+            playlists = library.playlists(**filters)
+        else:
+            playlists = plex.playlists(**filters)
         
         # Format playlist data (lightweight version - no items)
         playlist_data = []

@@ -576,31 +576,12 @@ def client_control_playback(client_name: str, action: str,
         if client is None:
             return _not_controllable(client_name, client_found_name)
         
-        # Check if the client has playback control capability
-        capabilities = getattr(client, 'protocolCapabilities', []) or []
-        if isinstance(capabilities, str):
-            capabilities = [capabilities]
-        
-        # Some clients don't report capabilities but still work
-        # So we'll try anyway and catch errors
-        
-        # Perform the requested action
+        # Perform the requested action. Capabilities are not checked first, as some
+        # clients work without reporting any.
         try:
-            # Transport controls
-            if action == 'play':
-                client.play(mtype=media_type)
-            elif action == 'pause':
-                client.pause(mtype=media_type)
-            elif action == 'stop':
-                client.stop(mtype=media_type)
-            elif action == 'skipNext':
-                client.skipNext(mtype=media_type)
-            elif action == 'skipPrevious':
-                client.skipPrevious(mtype=media_type)
-            elif action == 'stepForward':
-                client.stepForward(mtype=media_type)
-            elif action == 'stepBack':
-                client.stepBack(mtype=media_type)
+            # Transport controls: the client has a method of the same name
+            if action in ('play', 'pause', 'stop', 'skipNext', 'skipPrevious', 'stepForward', 'stepBack'):
+                getattr(client, action)(mtype=media_type)
             
             # Seeking
             elif action == 'seekTo':
@@ -612,7 +593,7 @@ def client_control_playback(client_name: str, action: str,
                 try:
                     current_time = client.timeline.time if client.timeline else 0
                     client.seekTo(current_time + (seconds * 1000), mtype=media_type)
-                except:
+                except Exception:
                     return json.dumps({
                         "status": "error",
                         "message": "Unable to get current playback position for seeking forward"
@@ -624,7 +605,7 @@ def client_control_playback(client_name: str, action: str,
                     current_time = client.timeline.time if client.timeline else 0
                     seek_time = max(0, current_time - (seconds * 1000))
                     client.seekTo(seek_time, mtype=media_type)
-                except:
+                except Exception:
                     return json.dumps({
                         "status": "error",
                         "message": "Unable to get current playback position for seeking back"
@@ -672,7 +653,7 @@ def client_control_playback(client_name: str, action: str,
                         "volume": getattr(timeline, "volume", None),
                         "muted": getattr(timeline, "muted", None)
                     }
-            except:
+            except Exception:
                 pass
             
             return json.dumps({
@@ -709,15 +690,14 @@ def client_navigate(client_name: str, action: str) -> str:
         plex = connect_to_plex()
         
         # Validate action
-        valid_actions = [
-            'moveUp', 'moveDown', 'moveLeft', 'moveRight',
-            'select', 'back', 'home', 'contextMenu'
-        ]
+        methods = {action: action for action in ('moveUp', 'moveDown', 'moveLeft', 'moveRight',
+                                                'select', 'contextMenu')}
+        methods.update(back='goBack', home='goToHome')
         
-        if action not in valid_actions:
+        if action not in methods:
             return json.dumps({
                 "status": "error",
-                "message": f"Invalid navigation action '{action}'. Valid actions are: {', '.join(valid_actions)}"
+                "message": f"Invalid navigation action '{action}'. Valid actions are: {', '.join(methods)}"
             })
         
         # Find the client
@@ -741,22 +721,7 @@ def client_navigate(client_name: str, action: str) -> str:
         
         # Perform the requested action
         try:
-            if action == 'moveUp':
-                client.moveUp()
-            elif action == 'moveDown':
-                client.moveDown()
-            elif action == 'moveLeft':
-                client.moveLeft()
-            elif action == 'moveRight':
-                client.moveRight()
-            elif action == 'select':
-                client.select()
-            elif action == 'back':
-                client.goBack()
-            elif action == 'home':
-                client.goToHome()
-            elif action == 'contextMenu':
-                client.contextMenu()
+            getattr(client, methods[action])()
             
             return json.dumps({
                 "status": "success",

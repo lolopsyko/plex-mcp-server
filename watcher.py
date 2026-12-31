@@ -19,36 +19,20 @@ class MCPServerHandler(FileSystemEventHandler):
         self.port = port
         self.start_server()
     
+    def stop_server(self):
+        if self.process is None or self.process.poll() is not None:
+            return
+        print("Stopping server...")
+        self.process.terminate()
+        try:
+            self.process.wait(timeout=0.3)
+        except subprocess.TimeoutExpired:
+            print("Server still running, killing forcefully...")
+            self.process.kill()
+            self.process.wait()
+    
     def start_server(self):
-        if self.process:
-            print("Forcefully stopping server...")
-            try:
-                # First try SIGTERM
-                self.process.terminate()
-                
-                # Give it a short time to terminate
-                for _ in range(3):
-                    if self.process.poll() is not None:
-                        break  # Process terminated
-                    time.sleep(0.1)
-                
-                # If still running, force kill
-                if self.process.poll() is None:
-                    print("Server still running, killing forcefully...")
-                    self.process.kill()
-                    
-                # Wait for process to be fully killed
-                self.process.wait()
-            except Exception as e:
-                print(f"Error stopping server: {e}")
-                
-            # In case the process is still running, try one more approach (platform specific)
-            try:
-                if self.process.poll() is None and hasattr(os, 'killpg'):
-                    import signal
-                    os.killpg(os.getpgid(self.process.pid), signal.SIGKILL)
-            except Exception:
-                pass
+        self.stop_server()
         
         command = [sys.executable, "-m", SERVER_MODULE]
         
@@ -61,21 +45,12 @@ class MCPServerHandler(FileSystemEventHandler):
             command.extend(["--port", str(self.port)])
         
         print(f"Starting server with command: {' '.join(command)}")
-        # Create the process in its own process group so we can kill it and all its children
-        if hasattr(subprocess, 'CREATE_NEW_PROCESS_GROUP') and sys.platform == 'win32':
-            # Windows-specific flag
-            self.process = subprocess.Popen(
-                command, 
-                cwd=SERVER_PATH, 
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP
-            )
+        # In its own process group, so that Ctrl+C reaches only the watcher
+        if sys.platform == 'win32':
+            options = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
         else:
-            # Unix-based systems
-            self.process = subprocess.Popen(
-                command, 
-                cwd=SERVER_PATH, 
-                preexec_fn=os.setsid if hasattr(os, 'setsid') else None
-            )
+            options = {"start_new_session": True}
+        self.process = subprocess.Popen(command, cwd=SERVER_PATH, **options)
     
     def on_modified(self, event):
         if event.src_path.endswith('.py'):
@@ -117,27 +92,5 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("Stopping watcher...")
         observer.stop()
-        if event_handler.process:
-            print("Forcefully stopping server...")
-            try:
-                # Try SIGTERM first
-                event_handler.process.terminate()
-                
-                # Give it a short time to terminate
-                for _ in range(3):
-                    if event_handler.process.poll() is not None:
-                        break
-                    time.sleep(0.1)
-                
-                # If still running, force kill
-                if event_handler.process.poll() is None:
-                    print("Server still running, killing forcefully...")
-                    event_handler.process.kill()
-                    
-                # Try process group kill as a last resort
-                if event_handler.process.poll() is None and hasattr(os, 'killpg'):
-                    import signal
-                    os.killpg(os.getpgid(event_handler.process.pid), signal.SIGKILL)
-            except Exception as e:
-                print(f"Error while stopping server: {e}")
+        event_handler.stop_server()
     observer.join()

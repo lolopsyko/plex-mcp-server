@@ -1,12 +1,13 @@
 import json
 import aiohttp
 import asyncio
+from collections import Counter, defaultdict
 from datetime import datetime
 from plexapi.exceptions import NotFound # type: ignore
 from modules import mcp, connect_to_plex, READ_ONLY, WRITE
 from modules.lookup import find_section
 from modules.profiles import server_for_user
-from urllib.parse import urljoin
+from urllib.parse import urlencode, urljoin
 from typing import Optional, Union
 
 def get_plex_headers(plex):
@@ -24,10 +25,96 @@ async def async_get_json(session, url, headers):
             try:
                 error_body = await response.text()
                 error_msg = error_body[:200]
-            except:
+            except Exception:
                 error_msg = "Could not read error body"
             raise Exception(f"Plex API error {status}: {error_msg}")
         return await response.json()
+
+PAGE_SIZE = 1000  # items per request when reading a whole library
+MAX_REQUESTS = 6  # simultaneous requests to Plex from one tool call
+
+
+async def _count(session, url, headers):
+    """Number of items behind a URL, without downloading them."""
+    headers = {**headers, 'X-Plex-Container-Start': '0', 'X-Plex-Container-Size': '0'}
+    container = (await async_get_json(session, url, headers))['MediaContainer']
+    return container.get('totalSize', container.get('size', 0))
+
+
+async def _all_items(session, url, headers):
+    """Every item behind a URL, read page by page."""
+    items = []
+    while True:
+        page_headers = {**headers, 'X-Plex-Container-Start': str(len(items)),
+                        'X-Plex-Container-Size': str(PAGE_SIZE)}
+        container = (await async_get_json(session, url, page_headers))['MediaContainer']
+        page = container.get('Metadata', [])
+        items.extend(page)
+        if not page or len(items) >= container.get('totalSize', len(items)):
+            return items
+
+
+async def _get_each(session, urls, headers):
+    """Fetch several URLs at once, a few at a time, and return the answers in order."""
+    semaphore = asyncio.Semaphore(MAX_REQUESTS)
+
+    async def get(url):
+        async with semaphore:
+            return await async_get_json(session, url, headers)
+    return await asyncio.gather(*(get(url) for url in urls))
+
+
+def _tag_counts(items, field):
+    return Counter(tag['tag'] for item in items for tag in item.get(field, []))
+
+
+def _common_stats(items):
+    """Top genres and studios, and items per decade. Empty ones are left out."""
+    stats = {
+        "topGenres": dict(_tag_counts(items, 'Genre').most_common(5)),
+        "topStudios": dict(Counter(i['studio'] for i in items if i.get('studio')).most_common(5)),
+        "byDecade": dict(sorted(Counter(i['year'] // 10 * 10 for i in items if i.get('year')).items())),
+    }
+    return {name: values for name, values in stats.items() if values}
+
+
+def _music_stats(artists, tracks):
+    tracks_by_artist = defaultdict(list)
+    for track in tracks:
+        tracks_by_artist[str(track.get('grandparentRatingKey'))].append(track)
+    
+    total_tracks = total_albums = 0
+    genres, years, formats = Counter(), Counter(), Counter()
+    artist_plays, album_plays = Counter(), Counter()
+    for artist in artists:
+        name = artist.get('title', '')
+        artist_tracks = tracks_by_artist.get(str(artist.get('ratingKey')), [])
+        total_tracks += len(artist_tracks)
+        total_albums += len({t['parentTitle'] for t in artist_tracks if t.get('parentTitle')})
+        genres.update(_tag_counts(artist_tracks, 'Genre'))
+        for track in artist_tracks:
+            plays = track.get('viewCount', 0)
+            artist_plays[name] += plays
+            if track.get('parentTitle'):
+                album_plays[f"{name} - {track['parentTitle']}"] += plays
+            year = track.get('parentYear') or track.get('year')
+            if year:
+                years[year] += 1
+            media = (track.get('Media') or [{}])[0]
+            if 'audioCodec' in media:
+                formats[media['audioCodec']] += 1
+    
+    details = {
+        "topGenres": dict(genres.most_common(10)),
+        "topArtists": dict(artist_plays.most_common(10)),
+        "topAlbums": dict(album_plays.most_common(10)),
+        "byYear": dict(sorted(years.items())),
+        "audioFormats": dict(formats),
+    }
+    return {"count": len(artists), "totalTracks": total_tracks, "totalAlbums": total_albums,
+            "totalPlays": sum(artist_plays.values()),
+            **{name: values for name, values in details.items() if values}}
+
 
 @mcp.tool(annotations=READ_ONLY)
 def library_list() -> str:
@@ -90,208 +177,36 @@ async def library_get_stats(library_name: str) -> str:
                 "totalItems": 0  # The section list has no count: set from the items below
             }
             
-            # Prepare URLs for concurrent requests
-            all_items_url = urljoin(base_url, f'library/sections/{section_id}/all')
-            unwatched_url = urljoin(base_url, f'library/sections/{section_id}/all?unwatched=1')
-            
-            # Make concurrent requests for all and unwatched items
-            all_data, unwatched_data = await asyncio.gather(
-                async_get_json(session, all_items_url, headers),
-                async_get_json(session, unwatched_url, headers)
-            )
-            all_data = all_data['MediaContainer']
-            unwatched_data = unwatched_data['MediaContainer']
-            result["totalItems"] = all_data.get('totalSize', all_data.get('size', 0))
-            
+            all_url = urljoin(base_url, f'library/sections/{section_id}/all')
             if library_type == 'movie':
-                movie_stats = {
-                    "count": all_data.get('size', 0),
-                    "unwatched": unwatched_data.get('size', 0)
-                }
-                
-                # Get genres, directors, studios stats
-                genres = {}
-                directors = {}
-                studios = {}
-                decades = {}
-                
-                for movie in all_data.get('Metadata', []):
-                    # Process genres
-                    for genre in movie.get('Genre', []):
-                        genre_name = genre['tag']
-                        genres[genre_name] = genres.get(genre_name, 0) + 1
-                    
-                    # Process directors
-                    for director in movie.get('Director', []):
-                        director_name = director['tag']
-                        directors[director_name] = directors.get(director_name, 0) + 1
-                    
-                    # Process studios
-                    studio = movie.get('studio')
-                    if studio:
-                        studios[studio] = studios.get(studio, 0) + 1
-                    
-                    # Process decades
-                    year = movie.get('year')
-                    if year:
-                        decade = (year // 10) * 10
-                        decades[decade] = decades.get(decade, 0) + 1
-                
-                # Add top items to results
-                if genres:
-                    movie_stats["topGenres"] = dict(sorted(genres.items(), key=lambda x: x[1], reverse=True)[:5])
+                movies, unwatched = await asyncio.gather(
+                    _all_items(session, all_url, headers),
+                    _count(session, f'{all_url}?unwatched=1', headers))
+                result["totalItems"] = len(movies)
+                result["movieStats"] = {"count": len(movies), "unwatched": unwatched, **_common_stats(movies)}
+                directors = dict(_tag_counts(movies, 'Director').most_common(5))
                 if directors:
-                    movie_stats["topDirectors"] = dict(sorted(directors.items(), key=lambda x: x[1], reverse=True)[:5])
-                if studios:
-                    movie_stats["topStudios"] = dict(sorted(studios.items(), key=lambda x: x[1], reverse=True)[:5])
-                if decades:
-                    movie_stats["byDecade"] = dict(sorted(decades.items()))
-                
-                result["movieStats"] = movie_stats
-                
+                    result["movieStats"]["topDirectors"] = directors
+            
             elif library_type == 'show':
-                # Prepare URLs for concurrent requests
-                seasons_url = urljoin(base_url, f'library/sections/{section_id}/all?type=3')
-                episodes_url = urljoin(base_url, f'library/sections/{section_id}/all?type=4')
-                
-                # Make concurrent requests for seasons and episodes
-                seasons_data, episodes_data = await asyncio.gather(
-                    async_get_json(session, seasons_url, headers),
-                    async_get_json(session, episodes_url, headers)
-                )
-                seasons_data = seasons_data['MediaContainer']
-                episodes_data = episodes_data['MediaContainer']
-                
-                # Process show stats
-                genres = {}
-                studios = {}
-                decades = {}
-                
-                for show in all_data.get('Metadata', []):
-                    # Process genres
-                    for genre in show.get('Genre', []):
-                        genre_name = genre['tag']
-                        genres[genre_name] = genres.get(genre_name, 0) + 1
-                    
-                    # Process studios
-                    studio = show.get('studio')
-                    if studio:
-                        studios[studio] = studios.get(studio, 0) + 1
-                    
-                    # Process decades
-                    year = show.get('year')
-                    if year:
-                        decade = (year // 10) * 10
-                        decades[decade] = decades.get(decade, 0) + 1
-                
-                show_stats = {
-                    "shows": all_data.get('size', 0),
-                    "seasons": seasons_data.get('size', 0),
-                    "episodes": episodes_data.get('size', 0),
-                    "unwatchedShows": unwatched_data.get('size', 0)
-                }
-                
-                # Add top items to results
-                if genres:
-                    show_stats["topGenres"] = dict(sorted(genres.items(), key=lambda x: x[1], reverse=True)[:5])
-                if studios:
-                    show_stats["topStudios"] = dict(sorted(studios.items(), key=lambda x: x[1], reverse=True)[:5])
-                if decades:
-                    show_stats["byDecade"] = dict(sorted(decades.items()))
-                
-                result["showStats"] = show_stats
-                
+                shows, unwatched, seasons, episodes = await asyncio.gather(
+                    _all_items(session, all_url, headers),
+                    _count(session, f'{all_url}?unwatched=1', headers),
+                    _count(session, f'{all_url}?type=3', headers),
+                    _count(session, f'{all_url}?type=4', headers))
+                result["totalItems"] = len(shows)
+                result["showStats"] = {"shows": len(shows), "seasons": seasons, "episodes": episodes,
+                                       "unwatchedShows": unwatched, **_common_stats(shows)}
+            
             elif library_type == 'artist':
-                # Initialize statistics
-                artist_stats = {
-                    "count": all_data.get('size', 0),
-                    "totalTracks": 0,
-                    "totalAlbums": 0,
-                    "totalPlays": 0
-                }
-                
-                # Track data for statistics
-                all_genres = {}
-                all_years = {}
-                top_artists = {}
-                top_albums = {}
-                audio_formats = {}
-                
-                # Process artists one by one for accurate stats
-                for artist in all_data.get('Metadata', []):
-                    artist_id = artist.get('ratingKey')
-                    artist_name = artist.get('title', '')
-                    
-                    if not artist_id:
-                        continue
-                    
-                    # Store artist views for top artists calculation
-                    artist_view_count = 0
-                    artist_albums = set()
-                    artist_track_count = 0
-                    
-                    # Get tracks directly for this artist
-                    artist_tracks_url = urljoin(base_url, f'library/sections/{section_id}/all?artist.id={artist_id}&type=10')
-                    artist_tracks_data = await async_get_json(session, artist_tracks_url, headers)
-                    
-                    if 'MediaContainer' in artist_tracks_data and 'Metadata' in artist_tracks_data['MediaContainer']:
-                        for track in artist_tracks_data['MediaContainer']['Metadata']:
-                            # Count total tracks
-                            artist_track_count += 1
-                            
-                            # Count track views for this artist
-                            track_views = track.get('viewCount', 0)
-                            artist_view_count += track_views
-                            artist_stats["totalPlays"] += track_views
-                            
-                            # Add album to set
-                            album_title = track.get('parentTitle')
-                            if album_title:
-                                artist_albums.add(album_title)
-                                
-                                # Track album plays for top albums
-                                album_key = f"{artist_name} - {album_title}"
-                                if album_key not in top_albums:
-                                    top_albums[album_key] = 0
-                                top_albums[album_key] += track_views
-                            
-                            # Process genres if available
-                            if 'Genre' in track:
-                                for genre in track.get('Genre', []):
-                                    genre_name = genre['tag']
-                                    all_genres[genre_name] = all_genres.get(genre_name, 0) + 1
-                            
-                            # Process years instead of decades
-                            year = track.get('parentYear') or track.get('year')
-                            if year:
-                                all_years[year] = all_years.get(year, 0) + 1
-                            
-                            # Track audio formats
-                            if 'Media' in track and track['Media'] and 'audioCodec' in track['Media'][0]:
-                                audio_codec = track['Media'][0]['audioCodec']
-                                audio_formats[audio_codec] = audio_formats.get(audio_codec, 0) + 1
-                    
-                    # Update top artists
-                    if artist_track_count > 0:
-                        top_artists[artist_name] = artist_view_count
-                    
-                    # Update totals
-                    artist_stats["totalTracks"] += artist_track_count
-                    artist_stats["totalAlbums"] += len(artist_albums)
-                
-                # Add top items to results
-                if all_genres:
-                    artist_stats["topGenres"] = dict(sorted(all_genres.items(), key=lambda x: x[1], reverse=True)[:10])
-                if top_artists:
-                    artist_stats["topArtists"] = dict(sorted(top_artists.items(), key=lambda x: x[1], reverse=True)[:10])
-                if top_albums:
-                    artist_stats["topAlbums"] = dict(sorted(top_albums.items(), key=lambda x: x[1], reverse=True)[:10])
-                if all_years:
-                    artist_stats["byYear"] = dict(sorted(all_years.items()))
-                if audio_formats:
-                    artist_stats["audioFormats"] = audio_formats
-                
-                result["musicStats"] = artist_stats
+                artists, tracks = await asyncio.gather(
+                    _all_items(session, all_url, headers),
+                    _all_items(session, f'{all_url}?type=10', headers))
+                result["totalItems"] = len(artists)
+                result["musicStats"] = _music_stats(artists, tracks)
+            
+            else:
+                result["totalItems"] = await _count(session, all_url, headers)
             
             return json.dumps(result)
             
@@ -382,6 +297,19 @@ def library_get_details(library_name: str) -> str:
     except Exception as e:
         return json.dumps({"status": "error", "message": f"Error getting library details: {str(e)}"})
 
+# Fields reported for each type: name in the result, attribute, value when missing
+RECENT_FIELDS = {
+    'movie': [("title", 'title', 'Unknown'), ("year", 'year', '')],
+    'show': [("title", 'title', 'Unknown'), ("year", 'year', '')],
+    'season': [("showTitle", 'parentTitle', 'Unknown Show'), ("seasonNumber", 'index', '?')],
+    'episode': [("showTitle", 'grandparentTitle', 'Unknown Show'), ("seasonNumber", 'parentIndex', '?'),
+                ("episodeNumber", 'index', '?'), ("title", 'title', 'Unknown')],
+    'album': [("artist", 'parentTitle', 'Unknown Artist'), ("title", 'title', 'Unknown')],
+    'track': [("artist", 'grandparentTitle', 'Unknown Artist'), ("album", 'parentTitle', 'Unknown Album'),
+              ("title", 'title', 'Unknown')],
+}
+
+
 @mcp.tool(annotations=READ_ONLY)
 def library_get_recently_added(count: int = 50, library_name: Optional[str] = None) -> str:
     """Get recently added media across all libraries or in a specific library.
@@ -421,76 +349,11 @@ def library_get_recently_added(count: int = 50, library_name: Optional[str] = No
         # Group results by type
         for item in recent:
             item_type = getattr(item, 'type', 'unknown')
-            if item_type not in result["items"]:
-                result["items"][item_type] = []
-            
-            try:
-                added_at = str(getattr(item, 'addedAt', 'Unknown date'))
-                
-                if item_type == 'movie':
-                    result["items"][item_type].append({
-                        "title": item.title,
-                        "year": getattr(item, 'year', ''),
-                        "addedAt": added_at
-                    })
-                
-                elif item_type == 'show':
-                    result["items"][item_type].append({
-                        "title": item.title,
-                        "year": getattr(item, 'year', ''),
-                        "addedAt": added_at
-                    })
-                
-                elif item_type == 'season':
-                    result["items"][item_type].append({
-                        "showTitle": getattr(item, 'parentTitle', 'Unknown Show'),
-                        "seasonNumber": getattr(item, 'index', '?'),
-                        "addedAt": added_at
-                    })
-                
-                elif item_type == 'episode':
-                    result["items"][item_type].append({
-                        "showTitle": getattr(item, 'grandparentTitle', 'Unknown Show'),
-                        "seasonNumber": getattr(item, 'parentIndex', '?'),
-                        "episodeNumber": getattr(item, 'index', '?'),
-                        "title": item.title,
-                        "addedAt": added_at
-                    })
-                
-                elif item_type == 'artist':
-                    result["items"][item_type].append({
-                        "title": item.title,
-                        "addedAt": added_at
-                    })
-                
-                elif item_type == 'album':
-                    result["items"][item_type].append({
-                        "artist": getattr(item, 'parentTitle', 'Unknown Artist'),
-                        "title": item.title,
-                        "addedAt": added_at
-                    })
-                
-                elif item_type == 'track':
-                    result["items"][item_type].append({
-                        "artist": getattr(item, 'grandparentTitle', 'Unknown Artist'),
-                        "album": getattr(item, 'parentTitle', 'Unknown Album'),
-                        "title": item.title,
-                        "addedAt": added_at
-                    })
-                
-                else:
-                    # Generic handler for other types
-                    result["items"][item_type].append({
-                        "title": getattr(item, 'title', 'Unknown'),
-                        "addedAt": added_at
-                    })
-            
-            except Exception as format_error:
-                # If there's an error formatting a particular item, just output basic info
-                result["items"][item_type].append({
-                    "title": getattr(item, 'title', 'Unknown'),
-                    "error": str(format_error)
-                })
+            fields = RECENT_FIELDS.get(item_type, [("title", 'title', 'Unknown')])
+            result["items"].setdefault(item_type, []).append({
+                **{name: getattr(item, attribute, default) for name, attribute, default in fields},
+                "addedAt": str(getattr(item, 'addedAt', 'Unknown date'))
+            })
         
         return json.dumps(result)
     except Exception as e:
@@ -586,8 +449,6 @@ async def library_get_contents(
                     return json.dumps({"status": "error", "message": f"media_type '{media_type}' is incompatible with this library"})
             library_type = media_type or target_section['type']
 
-            from urllib.parse import urlencode
-            
             # Build query parameters for filtering and pagination
             # Plex supports 'start' and 'size' as query parameters for library sections
             query_params = {
@@ -716,17 +577,17 @@ async def library_get_contents(
                     })
             
             elif library_type == 'show':
-                # Get all shows metadata in parallel
-                show_urls = [
-                    (item["ratingKey"], urljoin(base_url, f'library/metadata/{item["ratingKey"]}'))
-                    for item in all_data.get('Metadata', [])
-                ]
-                show_responses = await asyncio.gather(
-                    *[async_get_json(session, url, headers) for _, url in show_urls]
-                )
+                # The listing normally has the episode counts. Ask for a show only without them.
+                shows = all_data.get('Metadata', [])
+                counts = ('childCount', 'leafCount', 'viewedLeafCount')
+                incomplete = [show for show in shows if any(show.get(name) is None for name in counts)]
+                responses = await _get_each(
+                    session, [urljoin(base_url, f'library/metadata/{show["ratingKey"]}') for show in incomplete], headers)
+                details = {show["ratingKey"]: response['MediaContainer']['Metadata'][0]
+                           for show, response in zip(incomplete, responses)}
                 
-                for item, show_data in zip(all_data.get('Metadata', []), show_responses):
-                    show_data = show_data['MediaContainer']['Metadata'][0]
+                for item in shows:
+                    show_data = details.get(item["ratingKey"], item)
                     
                     year = item.get('year', 'Unknown')
                     season_count = show_data.get('childCount', 0)
@@ -749,64 +610,22 @@ async def library_get_contents(
                     })
             
             elif library_type == 'artist':
-                # Process artists one by one for more accurate track/album counting
-                artists_info = {}
+                # Track-level data gives more accurate counts than the artist rows
+                artists = [artist for artist in all_data.get('Metadata', []) if artist.get('ratingKey')]
+                responses = await _get_each(
+                    session, [urljoin(base_url, f'{endpoint}?artist.id={artist["ratingKey"]}&type=10')
+                              for artist in artists], headers)
                 
-                for artist in all_data.get('Metadata', []):
-                    artist_id = artist.get('ratingKey')
-                    artist_name = artist.get('title', '')
-                    
-                    if not artist_id:
-                        continue
-                    
-                    # Store the original artist viewCount and skipCount as fallback
-                    orig_view_count = artist.get('viewCount', 0)
-                    orig_skip_count = artist.get('skipCount', 0)
-                    
-                    # Get tracks directly for this artist
-                    artist_tracks_url = urljoin(base_url, f'{endpoint}?artist.id={artist_id}&type=10')
-                    artist_tracks_data = await async_get_json(session, artist_tracks_url, headers)
-                    
-                    # Initialize artist data
-                    if artist_id not in artists_info:
-                        artists_info[artist_id] = {
-                            "media_id": artist_id,
-                            "title": artist_name,
-                            "albums": set(),
-                            "trackCount": 0,
-                            "viewCount": 0,
-                            "skipCount": 0
-                        }
-                    
-                    # Count tracks and albums from the track-level data
-                    track_view_count = 0
-                    track_skip_count = 0
-                    if 'MediaContainer' in artist_tracks_data and 'Metadata' in artist_tracks_data['MediaContainer']:
-                        for track in artist_tracks_data['MediaContainer']['Metadata']:
-                            # Count each track
-                            artists_info[artist_id]["trackCount"] += 1
-                            
-                            # Add album to set (to get unique album count)
-                            if 'parentTitle' in track and track['parentTitle']:
-                                artists_info[artist_id]["albums"].add(track['parentTitle'])
-                            
-                            # Count views and skips
-                            track_view_count += track.get('viewCount', 0)
-                            track_skip_count += track.get('skipCount', 0)
-                    
-                    # Use the sum of track counts if they're non-zero, otherwise fall back to artist level counts
-                    artists_info[artist_id]["viewCount"] = track_view_count if track_view_count > 0 else orig_view_count
-                    artists_info[artist_id]["skipCount"] = track_skip_count if track_skip_count > 0 else orig_skip_count
-                
-                # Convert album sets to counts and add to results
-                for info in artists_info.values():
+                for artist, response in zip(artists, responses):
+                    tracks = response.get('MediaContainer', {}).get('Metadata', [])
                     result["items"].append({
-                        "media_id": info["media_id"],
-                        "title": info["title"],
-                        "albumCount": len(info["albums"]),
-                        "trackCount": info["trackCount"],
-                        "viewCount": info["viewCount"],
-                        "skipCount": info["skipCount"]
+                        "media_id": artist['ratingKey'],
+                        "title": artist.get('title', ''),
+                        "albumCount": len({t['parentTitle'] for t in tracks if t.get('parentTitle')}),
+                        "trackCount": len(tracks),
+                        # Fall back to the artist's own counts when no track has any
+                        "viewCount": sum(t.get('viewCount', 0) for t in tracks) or artist.get('viewCount', 0),
+                        "skipCount": sum(t.get('skipCount', 0) for t in tracks) or artist.get('skipCount', 0)
                     })
             
             else:

@@ -256,7 +256,7 @@ def get_media_details(media):
         'added_at': getattr(media, 'addedAt', None).strftime("%Y-%m-%d %H:%M:%S") if hasattr(media, 'addedAt') and media.addedAt else None,
         'rating': getattr(media, 'rating', None),
         'content_rating': getattr(media, 'contentRating', None),
-        'duration': format_duration(getattr(media, 'duration', None)) if hasattr(media, 'duration') and media.duration else None,
+        'duration': format_duration(getattr(media, 'duration', None)),
         'studio': getattr(media, 'studio', None),
         'year': getattr(media, 'year', None),
     }
@@ -277,11 +277,11 @@ def get_media_details(media):
 
     # Add type-specific fields
     if media.type == 'movie':
-        details['summary'] = getattr(media, 'summary', None) if hasattr(media, 'summary') else None
-        details['rating'] = getattr(media, 'userRating', None) if hasattr(media, 'userRating') else getattr(media, 'rating', None)
+        details['summary'] = getattr(media, 'summary', None)
+        details['rating'] = getattr(media, 'userRating', details['rating'])
     elif media.type == 'show':
         try:
-            details['summary'] = getattr(media, 'summary', None) if hasattr(media, 'summary') else None
+            details['summary'] = getattr(media, 'summary', None)
             
             # Fix rating display - check for userRating first, then regular rating
             user_rating = getattr(media, 'userRating', None)
@@ -290,43 +290,29 @@ def get_media_details(media):
             # Make sure to keep the content rating
             details['content_rating'] = getattr(media, 'contentRating', None)
             
-            details['seasons_count'] = len(media.seasons()) if hasattr(media, 'seasons') and callable(media.seasons) else 0
-            details['episodes_count'] = len(media.episodes()) if hasattr(media, 'episodes') and callable(media.episodes) else 0
+            # One request for all episodes, instead of one per season
+            seasons, episodes = media.seasons(), media.episodes()
+            episodes_by_season = {}
+            for episode in episodes:
+                episodes_by_season.setdefault(episode.parentRatingKey, []).append({
+                    'title': getattr(episode, 'title', 'Unknown'),
+                    'id': getattr(episode, 'ratingKey', None),
+                    'episode_number': getattr(episode, 'index', None),
+                    'duration': format_duration(getattr(episode, 'duration', None))
+                })
             
-            # Add list of seasons with episodes
-            if hasattr(media, 'seasons') and callable(media.seasons):
-                seasons = media.seasons()
-                seasons_list = []
-                
-                for season in seasons:
-                    season_data = {
-                        'title': getattr(season, 'title', f"Season {getattr(season, 'index', 'Unknown')}"),
-                        'id': getattr(season, 'ratingKey', None),
-                        'season_number': getattr(season, 'index', None),
-                        'episodes_count': 0,
-                        'episodes': []
-                    }
-                    
-                    # Add episodes for this season
-                    if hasattr(season, 'episodes') and callable(season.episodes):
-                        try:
-                            episodes = season.episodes()
-                            season_data['episodes_count'] = len(episodes)
-                            
-                            for episode in episodes:
-                                episode_data = {
-                                    'title': getattr(episode, 'title', 'Unknown'),
-                                    'id': getattr(episode, 'ratingKey', None),
-                                    'episode_number': getattr(episode, 'index', None),
-                                    'duration': format_duration(getattr(episode, 'duration', None)) if hasattr(episode, 'duration') and episode.duration else None
-                                }
-                                season_data['episodes'].append(episode_data)
-                        except Exception as e:
-                            season_data['error'] = str(e)
-                    
-                    seasons_list.append(season_data)
-                
-                details['seasons'] = seasons_list
+            details['seasons_count'] = len(seasons)
+            details['episodes_count'] = len(episodes)
+            details['seasons'] = []
+            for season in seasons:
+                season_episodes = episodes_by_season.get(season.ratingKey, [])
+                details['seasons'].append({
+                    'title': getattr(season, 'title', f"Season {getattr(season, 'index', 'Unknown')}"),
+                    'id': season.ratingKey,
+                    'season_number': getattr(season, 'index', None),
+                    'episodes_count': len(season_episodes),
+                    'episodes': season_episodes
+                })
         except Exception as e:
             details['summary'] = None
             details['seasons_count'] = 0
@@ -336,55 +322,45 @@ def get_media_details(media):
         details['show_title'] = getattr(media, 'grandparentTitle', None)
         details['season_number'] = getattr(media, 'parentIndex', None)
         details['episode_number'] = getattr(media, 'index', None)
-        details['summary'] = getattr(media, 'summary', None) if hasattr(media, 'summary') else None
-        details['rating'] = getattr(media, 'userRating', None) if hasattr(media, 'userRating') else getattr(media, 'rating', None)
+        details['summary'] = getattr(media, 'summary', None)
+        details['rating'] = getattr(media, 'userRating', details['rating'])
         
         # Remove studio field for episodes
-        if 'studio' in details:
-            del details['studio']
+        details.pop('studio', None)
     elif media.type == 'artist':
         try:   
-            details['summary'] = getattr(media, 'summary', None) if hasattr(media, 'summary') else None
-            details['albums_count'] = len(media.albums()) if hasattr(media, 'albums') and callable(media.albums) else 0
-            details['tracks_count'] = len(media.tracks()) if hasattr(media, 'tracks') and callable(media.tracks) else 0
-            details['rating'] = getattr(media, 'userRating', None) if hasattr(media, 'userRating') else getattr(media, 'rating', None)
+            details['summary'] = getattr(media, 'summary', None)
+            # Album rows carry their track counts, so the tracks need not be listed
+            albums = media.albums()
+            details['albums_count'] = len(albums)
+            details['tracks_count'] = details['total_count']
+            details['rating'] = getattr(media, 'userRating', details['rating'])
             
             # Remove fields not needed for artists
-            if 'content_rating' in details:
-                del details['content_rating']
-            if 'duration' in details:
-                del details['duration']
-            if 'studio' in details:
-                del details['studio']
-            if 'year' in details:
-                del details['year']
+            details.pop('content_rating', None)
+            details.pop('duration', None)
+            details.pop('studio', None)
+            details.pop('year', None)
             
-            # Add list of albums
-            if hasattr(media, 'albums') and callable(media.albums):
-                albums = media.albums()
-                albums_list = []
-                for album in albums:
-                    albums_list.append({
-                        'title': getattr(album, 'title', 'Unknown'),
-                        'id': getattr(album, 'ratingKey', None),
-                        'year': getattr(album, 'year', None),
-                        'tracks_count': len(album.tracks()) if hasattr(album, 'tracks') and callable(album.tracks) else 0
-                    })
-                details['albums'] = albums_list
+            details['albums'] = [{
+                'title': getattr(album, 'title', 'Unknown'),
+                'id': getattr(album, 'ratingKey', None),
+                'year': getattr(album, 'year', None),
+                'tracks_count': getattr(album, 'leafCount', 0) or 0
+            } for album in albums]
         except Exception as e:
             details['summary'] = None
             details['albums_count'] = 0
             details['tracks_count'] = 0
             details['error_details'] = str(e)
     elif media.type == 'album':
-        details['summary'] = getattr(media, 'summary', None) if hasattr(media, 'summary') else None
+        details['summary'] = getattr(media, 'summary', None)
         details['artist'] = getattr(media, 'parentTitle', 'Unknown Artist')
         details['artist_id'] = getattr(media, 'parentRatingKey', None)
-        details['rating'] = getattr(media, 'userRating', None) if hasattr(media, 'userRating') else getattr(media, 'rating', None)
+        details['rating'] = getattr(media, 'userRating', details['rating'])
         
         # Remove content_rating field for albums
-        if 'content_rating' in details:
-            del details['content_rating']
+        details.pop('content_rating', None)
         
         try:
             # Calculate total duration of all tracks
@@ -440,27 +416,24 @@ def get_media_details(media):
         details['track_number'] = getattr(media, 'index', None)
         details['disc_number'] = getattr(media, 'parentIndex', None)
         details['year'] = getattr(media, 'year', None)
-        details['rating'] = getattr(media, 'userRating', None) if hasattr(media, 'userRating') else getattr(media, 'rating', None)
+        details['rating'] = getattr(media, 'userRating', details['rating'])
         details['view_count'] = getattr(media, 'viewCount', 0)
         details['skip_count'] = getattr(media, 'skipCount', 0)
         
         # Remove fields not needed for tracks
-        if 'studio' in details:
-            del details['studio']
-        if 'content_rating' in details:
-            del details['content_rating']
-        if 'summary' in details:
-            del details['summary']
+        details.pop('studio', None)
+        details.pop('content_rating', None)
+        details.pop('summary', None)
         
         # If track doesn't have year, try to get it from the album
         if details['year'] is None and hasattr(media, 'album') and callable(getattr(media, 'album', None)):
             try:
                 album = media.album()
                 details['year'] = getattr(album, 'year', None)
-            except:
+            except Exception:
                 pass
     
-    # Add collections
+    # Add tags
     if hasattr(media, 'genres') and media.genres:
         details['genres'] = [genre.tag for genre in media.genres]
     
@@ -772,7 +745,7 @@ def media_get_artwork(media_title: str = None, media_id: int = None, library_nam
             if collection_method != "None" and hasattr(media, collection_method) and callable(getattr(media, collection_method)):
                 try:
                     available_versions = getattr(media, collection_method)()
-                except:
+                except Exception:
                     pass
             
             # Handle different output formats
