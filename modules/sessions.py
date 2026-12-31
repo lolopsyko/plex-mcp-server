@@ -61,30 +61,10 @@ def sessions_get_active() -> str:
             
             # Player information
             if player:
-                player_info = {
-                }
-                
-                # Add IP address if available
-                if hasattr(player, 'address'):
-                    player_info["ip"] = player.address
-                
-                # Add platform information if available
-                if hasattr(player, 'platform'):
-                    player_info["platform"] = player.platform
-                
-                # Add product information if available
-                if hasattr(player, 'product'):
-                    player_info["product"] = player.product
-                
-                # Add device information if available
-                if hasattr(player, 'device'):
-                    player_info["device"] = player.device
-                
-                # Add version information if available
-                if hasattr(player, 'version'):
-                    player_info["version"] = player.version
-                
-                session_info["player"] = player_info
+                fields = {"ip": "address", "platform": "platform", "product": "product",
+                          "device": "device", "version": "version"}
+                session_info["player"] = {name: getattr(player, attribute) for name, attribute in fields.items()
+                                          if hasattr(player, attribute)}
             
             # Add playback information
             # Live TV has no duration
@@ -203,92 +183,59 @@ def sessions_get_media_playback_history(media_title: str = None, library_name: s
         media_info["type"] = media_type
         media_info["formatted_title"] = formatted_title
         
-        # Get the history using the history() method 
-        try:
-            history_items = media.history()
-            
-            if not history_items:
-                return json.dumps({
-                    "status": "success",
-                    "message": f"No playback history found for '{formatted_title}'.",
-                    "media": media_info,
-                    "play_count": 0,
-                    "history": []
-                })
-            
-            history_data = []
-            
-            # Pre-fetch account and device info once to avoid N+1 network calls
-            try:
-                account = plex.myPlexAccount()
-                users = {u.id: u.title for u in account.users()}
-                users[account.id] = account.title
-                # The server records its owner as account 1, not by plex.tv ID
-                users[1] = account.title
-            except Exception:
-                users = {}
-            
-            try:
-                devices = {d.id: d.name for d in plex.systemDevices()}
-            except Exception:
-                devices = {}
-            
-            for item in history_items:
-                history_entry = {}
-                
-                # Get the username if available
-                account_id = getattr(item, 'accountID', None)
-                account_name = users.get(account_id, f"User ID: {account_id}") if account_id else "Unknown User"
-                history_entry["user"] = account_name
-                
-                # Get the timestamp when it was viewed
-                viewed_at = getattr(item, 'viewedAt', None)
-                viewed_at_str = viewed_at.strftime("%Y-%m-%d %H:%M") if viewed_at else "Unknown time"
-                history_entry["viewed_at"] = viewed_at_str
-                
-                # Device information if available
-                device_id = getattr(item, 'deviceID', None)
-                device_name = devices.get(device_id, f"Device ID: {device_id}") if device_id else "Unknown Device"
-                history_entry["device"] = device_name
-                history_data.append(history_entry)
-            
+        history_items = media.history()
+        
+        if not history_items:
             return json.dumps({
                 "status": "success",
+                "message": f"No playback history found for '{formatted_title}'.",
                 "media": media_info,
-                "play_count": len(history_items),
-                "history": history_data
-            }, indent=2)
+                "play_count": 0,
+                "history": []
+            })
+        
+        history_data = []
+        
+        # Pre-fetch account and device info once to avoid N+1 network calls
+        try:
+            account = plex.myPlexAccount()
+            users = {u.id: u.title for u in account.users()}
+            users[account.id] = account.title
+            # The server records its owner as account 1, not by plex.tv ID
+            users[1] = account.title
+        except Exception:
+            users = {}
+        
+        try:
+            devices = {d.id: d.name for d in plex.systemDevices()}
+        except Exception:
+            devices = {}
+        
+        for item in history_items:
+            history_entry = {}
             
-        except AttributeError:
-            # Fallback if history() method is not available
-            # Get basic view information
-            view_count = getattr(media, 'viewCount', 0) or 0
-            last_viewed_at = getattr(media, 'lastViewedAt', None)
+            # Get the username if available
+            account_id = getattr(item, 'accountID', None)
+            account_name = users.get(account_id, f"User ID: {account_id}") if account_id else "Unknown User"
+            history_entry["user"] = account_name
             
-            if view_count == 0:
-                return json.dumps({
-                    "status": "success", 
-                    "message": f"No one has watched '{formatted_title}' yet.",
-                    "media": media_info,
-                    "play_count": 0
-                })
+            # Get the timestamp when it was viewed
+            viewed_at = getattr(item, 'viewedAt', None)
+            viewed_at_str = viewed_at.strftime("%Y-%m-%d %H:%M") if viewed_at else "Unknown time"
+            history_entry["viewed_at"] = viewed_at_str
             
-            result = {
-                "status": "success",
-                "media": media_info,
-                "play_count": view_count,
-            }
-            
-            if last_viewed_at:
-                last_viewed_str = last_viewed_at.strftime("%Y-%m-%d %H:%M") if hasattr(last_viewed_at, 'strftime') else str(last_viewed_at)
-                result["last_viewed"] = last_viewed_str
-                
-            # Add any additional account info if available
-            account_info = getattr(media, 'viewedBy', [])
-            if account_info:
-                result["viewed_by"] = [account.title for account in account_info]
-            
-            return json.dumps(result, indent=2)
+            # Device information if available
+            device_id = getattr(item, 'deviceID', None)
+            device_name = devices.get(device_id, f"Device ID: {device_id}") if device_id else "Unknown Device"
+            history_entry["device"] = device_name
+            history_data.append(history_entry)
+        
+        return json.dumps({
+            "status": "success",
+            "media": media_info,
+            "play_count": len(history_items),
+            "history": history_data
+        }, indent=2)
         
     except Exception as e:
         return json.dumps({

@@ -60,7 +60,9 @@ class PlaylistProfileTests(unittest.IsolatedAsyncioTestCase):
     async def test_copy_resolves_source_and_destination_from_admin(self):
         source, destination = Mock(), Mock()
         target = Mock(ratingKey="42", title="Source playlist")
-        target.items.return_value = [SimpleNamespace(ratingKey=7)]
+        target.items.return_value = [SimpleNamespace(ratingKey=key) for key in (7, 8, 7)]
+        seven, eight = SimpleNamespace(ratingKey=7), SimpleNamespace(ratingKey=8)
+        destination.fetchItems.return_value = [eight, seven]
         source.playlists.return_value = [target]
         with patch.object(playlist, "connect_to_plex") as connect, patch.object(
             playlist, "server_for_user", side_effect=[source, destination]
@@ -72,10 +74,23 @@ class PlaylistProfileTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([call.kwargs["username"] for call in resolve.call_args_list],
                              ["Source", "Destination"])
             self.assertTrue(all(call.args[0] is connect.return_value for call in resolve.call_args_list))
-            destination.fetchItem.assert_called_once_with(7)
+            destination.fetchItems.assert_called_once_with([7, 8])
             destination.createPlaylist.assert_called_once_with(
-                title="Source playlist", items=[destination.fetchItem.return_value]
+                title="Source playlist", items=[seven, eight, seven]
             )
+
+    async def test_copy_creates_nothing_when_an_item_is_not_accessible(self):
+        source, destination = Mock(), Mock()
+        target = Mock(ratingKey="42", title="Source playlist")
+        target.items.return_value = [SimpleNamespace(ratingKey=7), SimpleNamespace(ratingKey=8)]
+        source.playlists.return_value = [target]
+        destination.fetchItems.return_value = [SimpleNamespace(ratingKey=7)]
+        with patch.object(playlist, "connect_to_plex"), patch.object(
+            playlist, "server_for_user", side_effect=[source, destination]
+        ):
+            result = await self.call("playlist_copy_to_user", {"username": "Destination", "playlist_id": 42})
+        self.assertEqual((result["status"], result["items_not_found"]), ("error", [8]))
+        destination.createPlaylist.assert_not_called()
 
     async def test_omitting_username_keeps_configured_account(self):
         with patch.object(playlist, "connect_to_plex") as connect:

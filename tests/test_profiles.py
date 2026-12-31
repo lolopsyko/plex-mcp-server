@@ -26,9 +26,23 @@ class ProfileTests(unittest.TestCase):
     def test_managed_title_and_shared_user(self):
         for home in (True, False):
             self.target.home = home
+            self.plex.__dict__.pop("_profile_servers", None)
             with patch("modules.profiles.PlexServer") as server:
                 self.assertIs(server_for_user(self.plex, username="eric"), server.return_value)
                 server.assert_called_once_with("http://plex.test", token="profile-token", timeout=15)
+
+    def test_profile_is_reused_briefly_and_never_shared(self):
+        other = Mock(id=43, username="Ana", title="Ana")
+        other.get_token.return_value = "other-token"
+        self.account.users.return_value.append(other)
+        with patch("modules.profiles.PlexServer", side_effect=lambda *a, **k: Mock(token=k["token"])), \
+                patch("modules.profiles.time.monotonic", return_value=100) as clock:
+            first = server_for_user(self.plex, username="Eric")
+            self.assertIs(server_for_user(self.plex, username=" eric "), first)
+            self.assertEqual(self.account.users.call_count, 1)
+            self.assertEqual(server_for_user(self.plex, username="Ana").token, "other-token")
+            clock.return_value = 131
+            self.assertIsNot(server_for_user(self.plex, username="Eric"), first)
 
     def test_missing_token_never_connects_as_owner(self):
         self.target.get_token.return_value = None

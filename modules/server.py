@@ -33,10 +33,7 @@ def server_get_plex_logs(num_lines: int = 100, log_type: str = "server", start_l
                 file_list = sorted(all_files)
                 return "Available log files:\n" + "\n".join(f"- {f}" for f in file_list)
                 
-            # Determine which file to read
-            log_file_path = None
-            
-            # 1. Try mapping for known types
+            # Names of the known types
             log_type_map = {
                 'server': 'Plex Media Server.log',
                 'scanner': 'Plex Media Scanner.log',
@@ -51,36 +48,10 @@ def server_get_plex_logs(num_lines: int = 100, log_type: str = "server", start_l
             
             target_name = log_type_map.get(log_type.lower(), log_type)
             
-            # 2. Try exact match in zip
-            if target_name in all_files:
-                log_file_path = target_name
-            else:
-                # 3. Try case-insensitive exact match
-                for f in all_files:
-                    if f.lower() == target_name.lower():
-                        log_file_path = f
-                        break
-                
-                # 4. Try partial match / suffix (e.g. searching for ".1.log")
-                if not log_file_path:
-                    candidates = []
-                    for f in all_files:
-                        if target_name.lower() in f.lower():
-                            candidates.append(f)
-                    
-                    if len(candidates) == 1:
-                        log_file_path = candidates[0]
-                    elif len(candidates) > 1:
-                        # Prefer exact suffix match if possible? Or just return the first/shortest?
-                        # Let's try to match if the user provided extension like .1.log
-                        for c in candidates:
-                            if c.endswith(target_name) or c.lower().endswith(target_name.lower()):
-                                log_file_path = c
-                                break
-                        if not log_file_path:
-                            # Default to first candidate
-                            log_file_path = candidates[0]
-
+            # An exact name first, then a suffix such as ".1.log", then any partial match
+            wanted = target_name.lower()
+            log_file_path = next((f for matches in (str.__eq__, str.endswith, str.__contains__)
+                                  for f in all_files if matches(f.lower(), wanted)), None)
             if not log_file_path:
                 return f"Could not find log file matching '{log_type}'. Available files:\n" + "\n".join(all_files[:20]) + ("\n..." if len(all_files) > 20 else "")
 
@@ -93,16 +64,10 @@ def server_get_plex_logs(num_lines: int = 100, log_type: str = "server", start_l
             
             # Handle Search
             if search_term:
-                matches = []
                 search_lower = search_term.lower()
-                for i, line in enumerate(lines):
-                    if search_lower in line.lower():
-                        matches.append(f"Line {i+1}: {line}")
-                        
-                # Pagination/Limits for search results
-                # Only use start_line if provided, otherwise show first X matches? 
-                # Or use num_lines to limit count.
+                matches = [f"Line {i}: {line}" for i, line in enumerate(lines, 1) if search_lower in line.lower()]
                 
+                # start_line and num_lines select among the matches
                 total_matches = len(matches)
                 if total_matches == 0:
                     return f"No matches found for '{search_term}' in {log_file_path}."

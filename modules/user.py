@@ -49,16 +49,9 @@ def user_search_users(search_term: str = None) -> str:
         
         if search_term:
             # Search for users that match the search term
-            found_users = []
-            for user in all_users:
-                username = (getattr(user, 'username', None) or '').lower()
-                email = (getattr(user, 'email', None) or '').lower()
-                title = (getattr(user, 'title', None) or '').lower()
-                
-                if (search_term.lower() in username or 
-                    search_term.lower() in email or 
-                    search_term.lower() in title):
-                    found_users.append(user)
+            term = search_term.lower()
+            found_users = [user for user in all_users if any(
+                term in (getattr(user, field, None) or '').lower() for field in ('username', 'email', 'title'))]
             
             if not found_users:
                 return json.dumps({"message": f"No users found matching '{search_term}'."})

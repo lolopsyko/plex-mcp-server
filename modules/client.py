@@ -15,6 +15,12 @@ from plexapi.client import PlexClient
 _volume_before_mute = {}
 
 
+def _local_uri(resource):
+    """Address of a player on the local network, or None."""
+    return next((getattr(conn, 'uri', None) for conn in getattr(resource, 'connections', None) or []
+                 if getattr(conn, 'local', False)), None)
+
+
 def _client_session(plex, client):
     """Return the session playing on a client, or None."""
     machine_id = getattr(client, 'machineIdentifier', '')
@@ -161,13 +167,7 @@ def client_list(include_details: bool = True, active_only: bool = False) -> str:
             platform = getattr(resource, 'platform', 'Unknown')
             product = getattr(resource, 'product', 'Unknown')
             
-            # Get local connection URI
-            local_uri = None
-            if hasattr(resource, 'connections') and resource.connections:
-                for conn in resource.connections:
-                    if getattr(conn, 'local', False):
-                        local_uri = getattr(conn, 'uri', None)
-                        break
+            local_uri = _local_uri(resource)
             
             # Check if this client has an active session
             info = session_info.get(machine_id, {})
@@ -407,19 +407,11 @@ def client_start_playback(media_title: str = None, client_name: str = None,
                     provides = getattr(r, 'provides', '') or ''
                     if 'player' not in provides.lower():
                         continue
-                    presence = getattr(r, 'presence', False)
-                    if presence:  # Only show online clients
-                        local_uri = None
-                        if hasattr(r, 'connections') and r.connections:
-                            for conn in r.connections:
-                                if getattr(conn, 'local', False):
-                                    local_uri = conn.uri
-                                    break
-                        if local_uri:
-                            client_list.append({
-                                "name": r.name,
-                                "platform": getattr(r, 'platform', 'Unknown')
-                            })
+                    if getattr(r, 'presence', False) and _local_uri(r):  # Only clients that are online
+                        client_list.append({
+                            "name": r.name,
+                            "platform": getattr(r, 'platform', 'Unknown')
+                        })
                 
                 if not client_list:
                     return json.dumps({
@@ -809,9 +801,9 @@ def client_set_streams(client_name: str, audio_stream_id: str = None,
                 "message": f"Successfully set streams for '{client_found_name}': {', '.join(changed_streams)}",
                 "client": client_found_name,
                 "changes": {
-                    "audio_stream": audio_stream_id if audio_stream_id is not None else None,
-                    "subtitle_stream": subtitle_stream_id if subtitle_stream_id is not None else None,
-                    "video_stream": video_stream_id if video_stream_id is not None else None
+                    "audio_stream": audio_stream_id,
+                    "subtitle_stream": subtitle_stream_id,
+                    "video_stream": video_stream_id
                 }
             }, indent=2)
         except Exception as e:

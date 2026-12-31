@@ -1,6 +1,10 @@
 """Select a user's view of the configured Plex server without changing global state."""
 
+import time
+
 from plexapi.server import PlexServer
+
+PROFILE_CACHE_SECONDS = 30  # Selecting a user takes several requests to plex.tv
 
 
 class ProfileAccessError(ValueError):
@@ -14,6 +18,12 @@ def server_for_user(plex, username=None, user_id=None):
         raise ProfileAccessError("user_id must be a positive Plex user ID")
     if username is not None and not username.strip():
         raise ProfileAccessError("username must not be empty")
+    # Kept on the connection itself, so that reconnecting forgets every profile
+    cache = plex.__dict__.setdefault("_profile_servers", {})
+    key = ("id", user_id) if user_id is not None else ("name", username.strip().casefold())
+    cached = cache.get(key)
+    if cached and time.monotonic() - cached[0] < PROFILE_CACHE_SECONDS:
+        return cached[1]
     try:
         account = plex.myPlexAccount()
         def matches(user):
@@ -37,7 +47,9 @@ def server_for_user(plex, username=None, user_id=None):
         token = target.get_token(plex.machineIdentifier)
         if not token:
             raise ProfileAccessError("Plex did not provide server access for this user. The configured account must administer the server.")
-        return PlexServer(plex._baseurl, token=token, timeout=15)
+        selected = PlexServer(plex._baseurl, token=token, timeout=15)
+        cache[key] = (time.monotonic(), selected)
+        return selected
     except ProfileAccessError:
         raise
     except Exception:

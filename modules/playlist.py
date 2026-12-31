@@ -227,7 +227,16 @@ def playlist_copy_to_user(playlist_title: str = None, playlist_id: int = None, u
             return problem
         
         destination = server_for_user(admin, username=username)
-        items = [destination.fetchItem(item.ratingKey) for item in playlist.items()]
+        keys = [item.ratingKey for item in playlist.items()]
+        unique = list(dict.fromkeys(keys))
+        found = {}
+        for start in range(0, len(unique), 100):
+            found.update((item.ratingKey, item) for item in destination.fetchItems(unique[start:start + 100]))
+        missing = [key for key in unique if key not in found]
+        if missing:
+            return failure(f"'{username}' cannot access every item. The playlist was not copied.",
+                           items_not_found=missing)
+        items = [found[key] for key in keys]  # In playlist order, repeated items included
         destination.createPlaylist(title=playlist.title, items=items)
 
         return json.dumps({
